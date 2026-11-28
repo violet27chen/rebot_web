@@ -34,7 +34,10 @@ import os
 import time
 import numpy as np
 
-from rebot_sort_support.async_action_buffer import ActionBuffer, AsyncActionError, FeedbackProgressWatchdog, TargetProjectionWatchdog, limit_action
+from rebot_sort_support.async_action_buffer import (
+    ActionBuffer, AsyncActionError, FeedbackProgressWatchdog, FullActionChunkBuffer,
+    TargetProjectionWatchdog, limit_action,
+)
 from rebot_sort_support.act_inference_process import run_actor
 
 
@@ -122,9 +125,10 @@ class AsyncACTPolicy:
         self.model_config = copy.deepcopy(config)
         self.config = copy.deepcopy(config)
         self.policy_type = getattr(config, 'type', 'act')
-        self.policy_label = 'SmolVLA' if self.policy_type == 'smolvla' else 'ACT'
-        if self.policy_type not in ('act', 'smolvla'):
-            raise AsyncActionError('异步动作块仅支持 ACT / SmolVLA')
+        labels = {'act': 'ACT', 'smolvla': 'SmolVLA', 'lingbot_native': 'LingBot-VLA 2.0'}
+        if self.policy_type not in labels:
+            raise AsyncActionError('不支持的分拣策略：' + self.policy_type)
+        self.policy_label = labels[self.policy_type]
         self.config.device = 'cpu'  # 严格将主控制循环端的设备标识设为 cpu，杜绝在主循环初始化 CUDA
         self.features = features
         self.names = list(features['action']['names'])
@@ -269,7 +273,12 @@ class AsyncACTPolicy:
 
     def reset(self):
         """重置动作缓冲区，递增代数序列号使旧异步数据作废。"""
-        self.buffer = ActionBuffer(len(self.names), self.fps, self.max_age, preserve_existing=True)
+        if getattr(self, 'policy_type', 'act') in ('lingbot_native', 'lingbotvla'):
+            # A large VLA takes long enough to infer that time-aligned suffix
+            # stitching would discard the learned approach/contact phase.
+            self.buffer = FullActionChunkBuffer(len(self.names), self.fps, self.max_age)
+        else:
+            self.buffer = ActionBuffer(len(self.names), self.fps, self.max_age, preserve_existing=True)
         self.generation = getattr(self, 'generation', 0) + 1
         self.buffer.generation = self.generation
         self.epoch = None
@@ -370,9 +379,10 @@ class AsyncACTPolicy:
             # 步骤 2：接收推理响应并按需触发提前下发
             if not self.failed:
                 self._receive(now, tick)
-                available = self.buffer.remaining(tick)
                 lead = max(math.ceil(self.chunk_size * self.ratio), math.ceil(self.last_inference_s * self.fps) + 2)
-                if available <= min(self.chunk_size, lead):
+                if isinstance(self.buffer, FullActionChunkBuffer) and self.last_inference_s > 0:
+                    lead = min(lead, math.ceil(self.last_inference_s * self.fps) + 2)
+                if self.buffer.needs_prediction(tick, min(self.chunk_size, lead)):
                     self._submit(observation, now, tick, task, robot_type)
 
                 # 步骤 3：从缓冲区取出当前 tick 的规划动作

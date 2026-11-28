@@ -151,7 +151,7 @@
   A.click("btnStop", function () {
     A.action(async function () {
       await A.stop();
-      A.ok("已请求停止；归零任务会从当前位置慢速收工", "#setupAlert");
+      A.ok("已请求停止；归零任务会从当前位置受控收工", "#setupAlert");
       A.refreshStatus();
     }, "#setupAlert");
   });

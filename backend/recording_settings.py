@@ -27,6 +27,31 @@ SIZES = {
 }
 
 
+def episode_tasks(settings):
+    """Return one task text per newly recorded episode."""
+    raw = settings.get('episode_tasks') or []
+    if isinstance(raw, str):
+        values = raw.splitlines()
+    elif isinstance(raw, (list, tuple)):
+        values = [str(item) for item in raw]
+    else:
+        raise ValueError('逐回合任务描述格式无效')
+    values = [value.strip() for value in values]
+    if not any(values):
+        return []
+    total = int(settings.get('num_episodes') or 0)
+    if total < 1:
+        raise ValueError('剧集数必须为正整数')
+    nonempty = [value for value in values if value]
+    if len(values) == 1 and len(nonempty) == 1:
+        return [nonempty[0]] * total
+    if len(values) != total:
+        raise ValueError(f'逐回合任务描述必须正好 {total} 行，当前 {len(values)} 行')
+    if not all(values):
+        raise ValueError('每个回合都必须填写任务描述；可使用“按剧集数补全文本”后再逐行修改')
+    return values
+
+
 def recording_options(cfg, dataset_root):
     """
     解析并校验数据集录制所使用的视频编码格式与目标采样帧率。
@@ -103,7 +128,8 @@ def recording_cameras(cfg, dataset_root):
         # 续录时强制严格比对历史特征维度
         if existing is not None:
             prefix = 'left_' if dual and (cfg.get('dual_arm') or {}).get('robot_type') == 'bi_seeed_b601_dm_follower' else ''
-            name = 'observation.images.' + prefix + camera['name']
+            feature_name = str(camera.get('feature_name') or camera['name'])
+            name = 'observation.images.' + prefix + feature_name
             feature = existing.get(name)
             if not feature or len(feature.get('shape', [])) != 3:
                 raise ValueError(f'续录数据集没有匹配的相机特征：{name}')

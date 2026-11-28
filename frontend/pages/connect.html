@@ -1,12 +1,11 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>设备连接与校准 · reBot 控制台</title><link rel="icon" href="/static/img/logo.svg"><link rel="stylesheet" href="/static/css/style.css?v=3.5.16-20261117-04"></head>
+<title>设备连接与校准 · reBot 控制台</title><link rel="stylesheet" href="/static/css/style.css?v=3.6.2-20261118-02"></head>
 <body><div id="shell"></div><main id="page" class="page">
  <div id="connAlert" class="alert"></div>
  <section class="card"><div class="card-h"><h2>机器人配置</h2><span class="badge" id="currentMode">读取中…</span></div>
- <div class="mode-settings"><div class="field"><label for="robotMode">控制对象</label><select id="robotMode" disabled><option value="single">单臂 · 一主一从</option><option value="dual">双臂 · 左右各一主一从</option></select></div>
- <span class="hint">选择后自动保存并应用</span></div>
- <p class="hint" id="modeHint">正在读取当前配置</p></section>
+ <div class="mode-settings"><div class="field"><label for="robotMode">控制对象</label><select id="robotMode" disabled><option value="single">单臂 · 一主一从</option><option value="dual">双臂 · 左右各一主一从</option></select></div></div>
+ <p class="hint" id="modeHint" hidden></p></section>
  <section class="card" id="deviceSettings"><div class="card-h"><h2 id="connectionTitle">机械臂连接</h2><span class="badge" id="connState">读取中…</span></div>
  <div data-mode="single" hidden><div class="row"><div class="field"><label for="leaderPort">主臂串口</label><select id="leaderPort" class="port-selector"></select></div><div class="field"><label for="followerPort">从臂串口</label><select id="followerPort" class="port-selector"></select></div></div>
  <details class="device-parameters"><summary>设备参数与夹持力矩</summary><div class="row">
@@ -37,10 +36,8 @@
  <section class="card" id="calibration"><div class="card-h"><h2>机械臂校准</h2><span class="sub">按设备分别校准</span></div>
  <div class="btn-row" data-mode="single" hidden><button class="btn" data-calibrate="leader" disabled>校准主臂</button><button class="btn" data-calibrate="follower" disabled>校准从臂</button></div>
  <div class="calibration-grid" data-mode="dual" hidden><div><h3>左臂</h3><div class="btn-row"><button class="btn" data-calibrate="left:leader" disabled>校准左主臂</button><button class="btn" data-calibrate="left:follower" disabled>校准左从臂</button></div></div><div><h3>右臂</h3><div class="btn-row"><button class="btn" data-calibrate="right:leader" disabled>校准右主臂</button><button class="btn" data-calibrate="right:follower" disabled>校准右从臂</button></div></div></div>
- <p class="hint">校准前先完成设备连接。命令需要输入时会弹出全局输入框；也可随时点击顶部“命令输入”。动作结束后可点击顶部“收工归零并失能”。</p>
  <details class="device-parameters"><summary>校准缓存与环境诊断</summary><div class="btn-row"><button class="btn subtle" id="btnClearRobots">清理从臂校准缓存</button><button class="btn subtle" id="btnClearTeleop">清理主臂校准缓存</button><button class="btn subtle" id="btnCheckEnv">环境检查</button></div></details></section>
- <section class="card" id="zeroAdjust"><div class="card-h"><h2>从臂零点调整</h2><span class="sub">单关节 / 整臂 · 明确确认后写入</span></div>
- <p class="hint">只有物理零位不正确时才重新设零。控制模式寄存器 10 超时属于通信问题，不能通过随意改零点解决。设零前托住机械臂、释放力矩，按官方零位姿态手动摆放；夹爪应完全闭合。</p>
+ <section class="card" id="zeroAdjust"><div class="card-h"><h2>从臂零点调整</h2></div>
  <div class="row"><div class="field"><label for="zeroArm">目标从臂</label><select id="zeroArm"><option value="left">当前从臂</option></select></div></div>
  <div class="zero-joints" id="zeroJoints">
  <label class="check"><input type="checkbox" id="zeroJoint1" value="1">1 · 底座旋转</label><label class="check"><input type="checkbox" id="zeroJoint2" value="2">2 · 肩部</label><label class="check"><input type="checkbox" id="zeroJoint3" value="3">3 · 肘部</label><label class="check"><input type="checkbox" id="zeroJoint4" value="4">4 · 腕部俯仰</label><label class="check"><input type="checkbox" id="zeroJoint5" value="5">5 · 腕部偏航</label><label class="check"><input type="checkbox" id="zeroJoint6" value="6">6 · 腕部旋转</label><label class="check"><input type="checkbox" id="zeroJoint7" value="7" checked>7 · 夹爪</label></div>
@@ -49,8 +46,7 @@
  <p class="hint" id="zeroState" role="status" aria-live="polite">尚未读取；实测角度不会自动替换校准零点。</p><div id="zeroAlert" class="alert"></div>
  <div class="scroll"><table class="table"><thead><tr><th>关节</th><th>实测角度</th><th>力矩状态</th></tr></thead><tbody id="zeroReadings"><tr><td colspan="3">点击“读取实测角度”查看当前从臂。</td></tr></tbody></table></div>
  </section>
- <section class="card" id="motorAdvanced"><div class="card-h"><h2>电机高级设置</h2><span class="sub">速度与加速度控制 · B601-DM 寄存器</span></div>
- <p class="hint">可读取并修改从臂各关节电机的最大速度上限（MAX_SPD，RID 6）、加速度（ACC，RID 4）与减速度（DEC，RID 5，负值）。“应用到电机”立即生效（断电恢复）；“写入并保存到 Flash”需在整臂失能状态下永久写入电机。</p>
+ <section class="card" id="motorAdvanced"><div class="card-h"><h2>电机高级设置</h2></div>
  <div class="row">
   <div class="field"><label for="motorArm">目标从臂</label><select id="motorArm"><option value="left">当前从臂</option></select></div>
   <div class="field"><label for="motorMaxSpeed">最大速度 MAX_SPD (rad/s)</label><input id="motorMaxSpeed" type="number" min="0.1" max="100" step="0.1" value="5.0"></div>
@@ -87,5 +83,5 @@
       </div>
     </details>
  <section class="card"><div class="card-h"><h2>接下来</h2><span class="sub">单臂与双臂使用同一套功能入口</span></div><div class="btn-row"><a class="btn" href="/p/teleop">遥操作</a><a class="btn" href="/p/dataset">采集数据</a><a class="btn" href="/p/train">模型训练</a><a class="btn" href="/p/eval">策略评估</a></div></section>
- </main><script src="/static/js/common.js?v=3.5.16-20261117-04"></script><script src="/static/js/connect.js?v=3.5.16-20261117-04"></script>
-  <script src="/static/js/autosave.js?v=3.5.16-20261117-04"></script><script src="/static/js/zero-adjust.js?v=3.5.16-20261117-04"></script><script src="/static/js/motor-settings.js?v=3.5.16-20261117-04"></script></body></html>
+ </main><script src="/static/js/common.js?v=3.7.2-20261123-text-header"></script><script src="/static/js/connect.js?v=3.7.0-20261122-01"></script>
+  <script src="/static/js/autosave.js?v=3.6.2-20261118-02"></script><script src="/static/js/zero-adjust.js?v=3.6.2-20261118-02"></script><script src="/static/js/motor-settings.js?v=3.6.2-20261118-02"></script></body></html>

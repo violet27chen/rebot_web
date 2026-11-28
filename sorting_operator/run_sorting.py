@@ -33,6 +33,22 @@ sys.path.insert(0,str(ROOT))
 JOINTS = ['shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_yaw','wrist_roll','gripper']
 ACTION_NAMES = [side+'_'+joint+'.pos' for side in ('left','right') for joint in JOINTS]
 SKILLS = ['unstack','push','flip_box','flip_bag','flatten','route_box','route_bag']
+DEFAULT_INSTRUCTIONS = {
+    'unstack': '把堆叠的快递分开，使包裹平放在工作区。',
+    'push': '把工作区外的快递包裹推到双臂工作区内。',
+    'flip_box': '用双臂翻转快递盒，使快递面单朝上。',
+    'flip_bag': '固定并翻转快递袋，使快递面单朝上。',
+    'flatten': '摊平快递袋上朝上的面单，便于读取单号。',
+    'route_box': '把面单朝上且已识别单号的快递盒推到右侧出料区。',
+    'route_bag': '把面单朝上且已识别单号的快递袋推到前方出料区。',
+}
+
+
+def skill_instruction(cfg, skill):
+    value = cfg.get('instructions', {}).get(skill, DEFAULT_INSTRUCTIONS.get(skill, '快递分拣，面单朝上后出料'))
+    if not isinstance(value, str) or not value.strip() or len(value) > 1000:
+        raise ValueError(f'{skill} 的任务指令必须为1–1000字的文本')
+    return value.strip()
 
 
 def load_settings(path):
@@ -47,7 +63,15 @@ def load_settings(path):
     cfg.setdefault('max_parcels',10); cfg.setdefault('stable_frames',3)
     cfg.setdefault('skill_entry_tolerance_deg',8.)
     cfg.setdefault('execution_mode','complete');cfg.setdefault('max_run_s',600.)
-    if cfg['execution_mode'] not in ('complete','skills'):raise ValueError('execution_mode 只能为complete或skills')
+    if cfg['execution_mode'] not in ('complete','skills','instructions'):
+        raise ValueError('execution_mode 只能为complete、skills或instructions')
+    if cfg['execution_mode'] == 'instructions':
+        if cfg.get('rules'):
+            raise ValueError('instructions 模式只用一个语言条件模型，请清空 rules')
+        if not isinstance(cfg.get('instructions', {}), dict):
+            raise ValueError('instructions 必须为技能到文本的映射')
+        for skill in SKILLS:
+            skill_instruction(cfg, skill)
     cfg.setdefault('workspace',[.15,.15,.85,.85]); cfg.setdefault('models',{})
     cfg.setdefault('rules',{}); cfg.setdefault('device','cuda')
     inference_settings(cfg)
@@ -114,11 +138,30 @@ def load_act_config(path,device):
     return config
 
 
+def make_inference(cfg, path, features):
+    from rebot_sort_support.async_act_runtime import AsyncACTPolicy
+
+    options = {}
+    settings = inference_settings(cfg)
+    if cfg['execution_mode'] == 'instructions' and cfg.get('lingbot_native'):
+        from rebot_sort_support.native_lingbot import native_plan
+
+        config = NS(type='lingbot_native', device=cfg['device'], use_amp=False,
+                    pretrained_path=Path(path), output_features={'action': NS(shape=(14,))})
+        options['_rebot_native'] = native_plan(cfg, Path(path))
+        if settings['flow_matching_steps']:
+            raise ValueError('原生 LingBot 请保留训练导出的 Flow Matching 次数，配置填 0')
+    else:
+        config = load_act_config(path,cfg['device'])
+    return AsyncACTPolicy(config, features, settings), options
+
+
 def model_plan(cfg, *, required=True):
     """Validate features before allocating camera buffers or opening a motor port."""
     camera_keys={c['name'] for c in cfg['cameras']}
     paths, feature_shape = {}, None
-    for skill in (['complete'] if cfg['execution_mode']=='complete' else SKILLS):
+    mode = cfg['execution_mode']
+    for skill in (['complete'] if mode in ('complete', 'instructions') else SKILLS):
         source=cfg.get('models',{}).get(skill)
         rule=cfg.get('rules',{}).get(skill)
         if rule:
@@ -139,6 +182,10 @@ def model_plan(cfg, *, required=True):
         if not (p/'config.json').exists():
             for candidate in [p/'pretrained_model',p/'checkpoints/last/pretrained_model']:
                 if (candidate/'config.json').exists():p=candidate;break
+        if mode == 'instructions' and cfg.get('lingbot_native'):
+            from rebot_sort_support.native_lingbot import native_plan
+            native = native_plan(cfg, p)
+            return {'complete': str(p)}, native['image_shape']
         info=json.loads((p/'config.json').read_text())
         for parent in [p,*list(p.parents)[:4]]:
             ref=parent/'dataset_reference.json'
@@ -148,6 +195,8 @@ def model_plan(cfg, *, required=True):
                     if reference.get(key) and reference[key]!=ACTION_NAMES:raise ValueError(skill+' 数据集关节顺序与B601执行契约不一致')
                 break
         if info.get('type') not in ('act','smolvla'):raise ValueError(skill+' 仅支持 ACT / SmolVLA')
+        if mode == 'instructions' and info['type'] != 'smolvla':
+            raise ValueError('自动指令模式需要支持语言输入的 SmolVLA 或 LingBot-VLA 2.0')
         if list(info.get('output_features',{}).get('action',{}).get('shape',[]))!=[14]:raise ValueError(skill+' 动作维度必须为14')
         inputs=info.get('input_features',{})
         if list(inputs.get('observation.state',{}).get('shape',[]))!=[14]:raise ValueError(skill+' 状态维度必须为14')
@@ -181,7 +230,8 @@ def choose_skill(scene, cfg):
     if parcel.get('waybill'):
         return 'CLASSIFY_FINAL','route_'+kind,parcel
     if parcel.get('label_visible'):
-        if kind=='bag' and (cfg['models'].get('flatten') or cfg.get('rules',{}).get('flatten')):
+        if kind=='bag' and (cfg.get('execution_mode') == 'instructions' or
+                            cfg['models'].get('flatten') or cfg.get('rules',{}).get('flatten')):
             return 'SCAN_BARCODE','flatten',parcel
         return 'SCAN_BARCODE',None,parcel
     return 'SKILL_FLIP_'+kind.upper(),'flip_'+kind,parcel
@@ -192,6 +242,8 @@ class Workflow:
         self.cfg=cfg;self.skill=None;self.started=0.;self.phase='SCAN_WORKSPACE'
         self.attempts={};self.completed=0;self.stable=0;self.key=None;self.last_sequence=-1
         self.route_target=None;self.route_started=False;self.target_bbox=None
+        self.transition_key = None
+        self.lost_frames = 0
     def update(self,scene,now):
         # Repeated reads of a slow scene inference are not independent confirmations.
         if scene.get('sequence')==self.last_sequence:return None
@@ -203,7 +255,10 @@ class Workflow:
             candidate=min(parcels,key=lambda p:((p['bbox'][0]+p['bbox'][2])/2-cx)**2+((p['bbox'][1]+p['bbox'][3])/2-cy)**2)
             distance=math.hypot((candidate['bbox'][0]+candidate['bbox'][2])/2-cx,(candidate['bbox'][1]+candidate['bbox'][3])/2-cy)
             if distance<.2:tracked=candidate;self.target_bbox=candidate['bbox']
-        selected={'parcels':[tracked]} if self.skill and tracked else scene
+        by_instruction = self.cfg['execution_mode'] == 'instructions'
+        if tracked:
+            self.lost_frames = 0
+        selected={'parcels':[tracked]} if tracked and (self.skill or by_instruction) else scene
         phase,skill,target=choose_skill(selected,self.cfg)
         if self.skill:
             if self.skill.startswith('route_'):
@@ -216,10 +271,20 @@ class Workflow:
                         return 'hold'
                 else:self.stable=0
             elif tracked and skill!=self.skill:
-                self.stable+=1
+                transition = (phase, skill)
+                self.stable = self.stable + 1 if not by_instruction or transition == self.transition_key else 1
+                self.transition_key = transition
                 if self.stable>=self.cfg['stable_frames']:
                     self.skill=None;self.stable=0;return 'hold'
-            else:self.stable=0
+            else:self.stable=0;self.transition_key=None
+            if by_instruction and not tracked:
+                # Consecutive missing detections suspend motion, never count as an exit.
+                self.lost_frames += 1
+                if self.lost_frames >= self.cfg['stable_frames']:
+                    self.skill = None
+                    self.target_bbox = None
+                    self.stable = 0
+                    return 'hold'
             if now-self.started>self.cfg['skill_seconds']:
                 self.skill=None;self.stable=0
                 return 'hold'
@@ -230,6 +295,8 @@ class Workflow:
             attempts=self.attempts.get(skill,0)+1
             if attempts>self.cfg['max_skill_attempts']:raise RuntimeError('技能重试上限，等待人工检查：'+skill)
             self.attempts[skill]=attempts;self.skill=skill;self.started=now;self.stable=0
+            self.transition_key = None
+            self.lost_frames = 0
             self.target_bbox=target['bbox']
             if skill.startswith('route_'):self.route_target=target['bbox']
             return skill
@@ -446,7 +513,7 @@ def scene_worker(cfg,nodes,output,stop):
             with top['condition']:
                 top['condition'].wait_for(lambda:top['sequence'].value!=last or stop.is_set(),timeout=.5)
                 if stop.is_set():return
-                if not top['sequence'].value:continue
+                if top['sequence'].value == last:continue
                 stamp=top['stamp'].value;last=top['sequence'].value
                 rgb=np.frombuffer(top['pixels'],np.uint8).reshape(top['height'],top['width'],3).copy()
             if time.monotonic()-stamp>cfg['camera_max_age_s']:continue
@@ -482,10 +549,12 @@ def validate_physical(cfg):
     limits=cfg.get('torque_limits_nm')
     if not isinstance(limits,list) or len(limits)!=14 or not all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0 for v in limits):raise ValueError('必须填写经现场验证的14个关节力矩阈值 torque_limits_nm，不使用猜测的安全值')
     if cfg.get('hardware_validated') is not True:raise ValueError('核对端口、关节方向、URDF、力矩阈值后设置 hardware_validated=true')
-    if cfg['execution_mode']=='skills' and not cfg.get('yolo_model'):raise ValueError('独立技能选择需要包裹YOLO模型')
+    if cfg['execution_mode'] in ('skills','instructions') and not cfg.get('yolo_model'):
+        raise ValueError('自动场景判断需要配置能识别快递盒、袋和堆叠的 YOLO 权重')
     if cfg.get('yolo_model') and not resolve(cfg,cfg['yolo_model']).is_file():raise ValueError('YOLO权重文件不存在')
     paths,shape=model_plan(cfg)
-    for skill in paths:
+    entry_skills = SKILLS if cfg['execution_mode'] == 'instructions' else paths
+    for skill in entry_skills:
         entry=cfg.get('skill_entries',{}).get(skill)
         if not isinstance(entry,dict) or len(entry.get('min_motor_deg',[]))!=14 or len(entry.get('max_motor_deg',[]))!=14:raise ValueError('缺少技能入口实测角度范围：'+skill+'；可由训练师 export_handoff.py 从数据集导出')
         if not all(math.isfinite(float(a)) and math.isfinite(float(b)) and a<=b for a,b in zip(entry['min_motor_deg'],entry['max_motor_deg'])):raise ValueError('技能入口范围无效：'+skill)
@@ -531,7 +600,7 @@ def dashboard(app,host,port):
                 cards=''.join(f'<article><h3>{html.escape(n["name"])}</h3><img src="/stream/{i}"></article>' for i,n in enumerate(app.cameras.nodes))
                 body=('''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>快递分拣执行台</title>
 <style>body{font:16px system-ui;margin:24px;background:#f4f6fa;color:#17243b}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}article,pre{padding:18px;background:white;border-radius:14px}img{width:100%;cursor:zoom-in}button{padding:12px 20px;border:0;border-radius:9px;margin:8px;background:#2557cf;color:white}dialog{border:0;border-radius:16px;max-width:90vw}dialog img{max-height:85vh;width:auto;max-width:85vw}pre{white-space:pre-wrap}</style>
-<h1>快递分拣执行台</h1><p>三路画面共用一个相机进程。完整流程由同一个ACT执行；未配置独立包裹检测时，扫码只作监视，不自动确认出料数量。</p>
+<h1>快递分拣执行台</h1><p>当前指令与分拣进度会随场景实时更新。</p>
 <button onclick="if(confirm('确认端口和模型已核对、人员与障碍物已离开机械臂运动范围，开始自主分拣？'))send('start')">开始分拣</button>
 <button onclick="if(confirm('停止策略，双臂从当前位置慢速归零并失能。确认归零路径已清空？'))send('home')">收工归零并失能</button>
 <pre id="state">正在连接执行进程…</pre><main>'''+cards+'''</main><dialog id="zoom" onclick="if(event.target===this)this.close()"><button onclick="document.querySelector('#zoom').close()">×</button><img id="large"></dialog>
@@ -569,7 +638,8 @@ class Runtime:
         self.control_requests=self.ctx.Queue(8);self.control_replies=self.ctx.Queue(16);self.scenes=self.ctx.Queue(2)
         self.control_stop=self.ctx.Event();self.scene_stop=self.ctx.Event();self.closed=threading.Event();self.commands=queue.Queue(8)
         self.control=self.vision=None;self.models={};self.active=None;self.scene=None;self.browser_at=0.
-        self.status={'phase':'PREPARING','message':'准备相机、视觉与ACT模型；尚未连接机械臂','completed':0}
+        self.status={'phase':'PREPARING','message':'准备相机、视觉与模型','completed':0,
+                     'execution_mode':cfg['execution_mode'],'instruction':None}
         height,width=(shape[1],shape[2]) if shape else (360,640)
         self.cameras=CaptureService(NS(size=(width,height),cameras=cfg['cameras'],capture_size=tuple(cfg.get('capture_size',[1920,1080])),fps=cfg['fps'],preview_port=0))
         self.workflow=CompleteWorkflow(cfg) if cfg['execution_mode']=='complete' else Workflow(cfg)
@@ -594,13 +664,16 @@ class Runtime:
         self.control.start();self.status.update(phase='CONNECTING',message='控制进程检查双臂反馈及重力负载')
     def hold(self,reason):
         if self.active:
-            self.models[self.active].deactivate();self.active=None
+            self.active_policy().deactivate();self.active=None
         self.rule=None
         if self.control and self.control.is_alive() and self.state[42]>0:
             contract=json.loads((ROOT/'assets/robot_contract.json').read_text())
             directions=[contract['joint_directions'][j] for _ in range(2) for j in JOINTS]
             self.set_command([math.degrees(q)/d for q,d in zip(self.state[:14],directions)])
-        self.status.update(phase='HOLD',message=reason)
+        self.status.update(phase='HOLD',message=reason,instruction=None,async_inference=None)
+    def active_policy(self):
+        key = 'complete' if self.cfg['execution_mode'] == 'instructions' else self.active
+        return self.models[key]
     def fault(self,reason):
         first=self.status.get('phase')!='FAULT'
         self.hold(reason);self.status['phase']='FAULT'
@@ -611,7 +684,8 @@ class Runtime:
         print('[分拣故障] '+reason,flush=True)
     def switch(self,skill):
         self.hold('等待技能交接')
-        self.status.update(phase=skill.upper(),message='切换技能：'+skill)
+        by_instruction = self.cfg['execution_mode'] == 'instructions'
+        self.status.update(phase=skill.upper(), message=('执行场景指令：' if by_instruction else '切换技能：') + skill)
         if skill in self.cfg.get('rules',{}):
             self.rule=json.loads(resolve(self.cfg,self.cfg['rules'][skill]).read_text());self.rule_started=time.monotonic()
             current=[math.degrees(v) for v in self.state[:14]]
@@ -622,11 +696,12 @@ class Runtime:
             current=[math.degrees(q) for q in self.feedback]
             tolerance=self.cfg['skill_entry_tolerance_deg']
             if any(not lo-tolerance<=q<=hi+tolerance for q,lo,hi in zip(current,entry['min_motor_deg'],entry['max_motor_deg'])):raise RuntimeError('当前姿态不在技能训练入口范围：'+skill+'；需要补采交接数据或已验证过渡轨迹，未自动回零')
-            self.active=skill;policy=self.models[skill]
+            self.active=skill;policy=self.active_policy()
             policy.attach(self.robot,{},self.cfg['fps']);policy.reset()
+            self.status['instruction'] = skill_instruction(self.cfg, skill) if by_instruction else skill_instruction({}, 'complete')
+            print(f'[分拣指令] {skill} · {self.status["instruction"]}', flush=True)
     def run(self):
         import numpy as np
-        from rebot_sort_support.async_act_runtime import AsyncACTPolicy
         features={'action':{'dtype':'float32','shape':[14],'names':ACTION_NAMES},'observation.state':{'dtype':'float32','shape':[14],'names':ACTION_NAMES}}
         server=None
         try:
@@ -636,9 +711,8 @@ class Runtime:
             print(f'执行台：http://{self.host}:{self.port}；等待模型预热完成及网页开始确认。',flush=True)
             for skill,path in self.paths.items():
                 self.status['message']='加载并预热技能：'+skill
-                config=load_act_config(path,self.cfg['device'])
-                policy=AsyncACTPolicy(config,features,inference_settings(self.cfg))
-                self.models[skill]=policy;policy.start({})
+                policy, options = make_inference(self.cfg,path,features)
+                self.models[skill]=policy;policy.start(options)
             self.vision=self.ctx.Process(target=scene_worker,args=(self.cfg,self.cameras.nodes,self.scenes,self.scene_stop),name='sorting-YOLO-waybill')
             self.vision.start();self.status.update(phase='READY',message='相机和模型已准备；请在网页确认开始')
             signal.signal(signal.SIGINT,lambda *_:self.commands.put('home'))
@@ -679,6 +753,8 @@ class Runtime:
                         event=self.workflow.update(self.scene,began)
                         if event=='hold':self.hold('重新观察包裹状态')
                         elif event:self.switch(event)
+                        elif self.cfg['execution_mode'] == 'instructions' and not self.active:
+                            self.status.update(phase=self.workflow.phase, message='等待场景确认')
                         self.status['completed']=self.workflow.completed if self.cfg.get('yolo_model') else None
                         self.status['waybills']=self.scene.get('codes',[])
                         self.status['supervision']=self.scene.get('supervision','yolo')
@@ -689,7 +765,8 @@ class Runtime:
                             self.fault('已达到本轮分拣数量，保持姿态；确认现场路径后点击收工')
                         elif self.active:
                             obs=snapshot(self.cameras.nodes,self.cfg['camera_max_age_s']);obs['observation.state']=np.degrees(np.array(self.feedback)).astype(np.float32)
-                            policy=self.models[self.active];target=policy.predict(obs,task='快递分拣，面单朝上后出料',robot_type='bi_seeed_b601_dm_follower')
+                            policy=self.active_policy()
+                            target=policy.predict(obs,task=self.status['instruction'],robot_type='bi_seeed_b601_dm_follower')
                             self.status['async_inference']={'pid':policy.process.pid if policy.process else None,
                                 'waiting':policy.waiting_for_prediction,'inference_ms':round(policy.last_inference_s*1000,1),
                                 'buffer_steps':policy.buffer.remaining(policy.tick+1),'reason':policy.failure_reason}
@@ -727,20 +804,18 @@ class Runtime:
 def check_async(cfg,seconds=5.):
     """Exercise the actual model/IPC/buffer, without importing motor or camera I/O."""
     import numpy as np
-    from rebot_sort_support.async_act_runtime import AsyncACTPolicy
     paths,shape=model_plan(cfg)
-    if not paths:raise ValueError('异步检查需要一个ACT模型路径')
+    if not paths:raise ValueError('异步检查需要一个模型路径')
     path=paths.get('complete',next(iter(paths.values())))
-    config=load_act_config(path,cfg['device'])
     features={'action':{'dtype':'float32','shape':[14],'names':ACTION_NAMES},'observation.state':{'dtype':'float32','shape':[14],'names':ACTION_NAMES}}
     for camera in cfg['cameras']:
         features['observation.images.'+camera['name']]={'dtype':'video','shape':[shape[1],shape[2],3]}
-    client=AsyncACTPolicy(config,features,inference_settings(cfg))
+    client, options = make_inference(cfg,path,features)
     observation={k:np.zeros(v['shape'],np.uint8 if v['dtype']=='video' else np.float32) for k,v in features.items() if k.startswith('observation.')}
     contract=json.loads((ROOT/'assets/robot_contract.json').read_text());directions=np.array([contract['joint_directions'][j] for _ in range(2) for j in JOINTS])
     predictions=waits=chunks=0;first=None;max_poll=0.;latencies=[]
     try:
-        client.start({});client.attach(None,{},cfg['fps']);client.reset()
+        client.start(options);client.attach(None,{},cfg['fps']);client.reset()
         start=time.monotonic();last_request=0
         while time.monotonic()-start<seconds:
             began=time.monotonic();tick=int((began-start)*cfg['fps'])
@@ -749,7 +824,8 @@ def check_async(cfg,seconds=5.):
                 chunks+=1;last_request=client.buffer.last_request;latencies.append(client.last_inference_s)
             lead=max(math.ceil(client.chunk_size*client.ratio),math.ceil(client.last_inference_s*cfg['fps'])+2)
             if client.buffer.remaining(tick)<=min(client.chunk_size,lead):
-                client._submit(observation,began,tick,'快递分拣','bi_seeed_b601_dm_follower')
+                task = skill_instruction(cfg, 'push') if cfg['execution_mode'] == 'instructions' else '快递分拣'
+                client._submit(observation,began,tick,task,'bi_seeed_b601_dm_follower')
             value=client.buffer.take(tick)
             if value is not None:
                 predictions+=1;first=first if first is not None else began-start
@@ -789,14 +865,15 @@ def main(argv=None):
         if not math.isfinite(args.seconds) or not 1<=args.seconds<=30:raise ValueError('--seconds 必须在1~30之间')
         return check_async(cfg,args.seconds)
     if args.simulate:
-        print('以下为辅助视觉状态选择的合成检查；complete模式始终使用同一个ACT，不按这些标签换模型。')
+        print('合成场景检查')
         common={'bbox':[.3,.3,.6,.6],'score':.9,'kind':'box'}
         for name,parcel in [('堆叠',{**common,'stacked':True}),('面单未验证朝上',common),('盒/袋分类',{**common,'kind':'bag','waybill':'SF1234567890'}),('正常直接出料',{**common,'waybill':'123456789012'})]:
-            print(name,'→',choose_skill({'parcels':[parcel]},cfg)[:2])
+            phase, skill, _ = choose_skill({'parcels':[parcel]},cfg)
+            print(name, '→', phase, skill, '→', skill_instruction(cfg, skill))
         return 0
     if args.dry_run or not(args.execute or args.check):
-        wanted=['complete'] if cfg['execution_mode']=='complete' else SKILLS
-        print(json.dumps({'config':str(args.config),'execution_mode':cfg['execution_mode'],'ports':cfg['ports'],'cameras':cfg['cameras'],'models':cfg['models'],'processes':['CAN控制/重力补偿/看门狗','单相机采集进程（三路）','可选YOLO/面单扫码','已预热ACT推理进程'],'motion_enabled':False,'missing_skills':[k for k in wanted if k!='flatten' and not(cfg['models'].get(k) or cfg['rules'].get(k))],'torque_limits_configured':isinstance(cfg.get('torque_limits_nm'),list)},ensure_ascii=False,indent=2));return 0
+        wanted=['complete'] if cfg['execution_mode'] in ('complete','instructions') else SKILLS
+        print(json.dumps({'config':str(args.config),'execution_mode':cfg['execution_mode'],'ports':cfg['ports'],'cameras':cfg['cameras'],'models':cfg['models'],'processes':['CAN控制/重力补偿/看门狗','单相机采集进程（三路）','YOLO/面单扫码','已预热策略推理进程'],'motion_enabled':False,'missing_skills':[k for k in wanted if k!='flatten' and not(cfg['models'].get(k) or cfg['rules'].get(k))],'torque_limits_configured':isinstance(cfg.get('torque_limits_nm'),list)},ensure_ascii=False,indent=2));return 0
     paths,shape=validate_physical(cfg)
     if args.check:print('配置、依赖、14维动作及三路相机键检查通过；未打开设备。');return 0
     from rebot_sort_support.capture import check_owners

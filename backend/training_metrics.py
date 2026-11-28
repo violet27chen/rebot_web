@@ -19,6 +19,7 @@ import re
 NUMBER = r'[+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
 # 匹配 Loss 字段正则
 LOSS_RE = re.compile(r'\b(?:train_loss|loss)\s*[=:]?\s*(' + NUMBER + r')(?![\w.])', re.I)
+VAL_LOSS_RE = re.compile(r'\b(?:val_loss|validation_loss)\s*[=:]?\s*(' + NUMBER + r')(?![\w.])', re.I)
 # 匹配步数/轮次字段正则（附带单位后缀 K, M, B, T 等）
 STEP_RE = re.compile(r'\b(?:global_step|iterations?|steps?|epochs?)\s*[=:]?\s*(' + NUMBER + r')([KMBTQ]?)(?![\w.])', re.I)
 
@@ -67,7 +68,8 @@ def parse_metric(line):
     Returns:
         dict or None: 若匹配成功返回 {'value': float, 'step': int or None}，否则返回 None。
     """
-    loss = LOSS_RE.search(line)
+    val_loss = VAL_LOSS_RE.search(line)
+    loss = val_loss or LOSS_RE.search(line)
     if not loss:
         return None
     value = float(loss[1].replace(',', ''))
@@ -76,5 +78,6 @@ def parse_metric(line):
     step = STEP_RE.search(line)
     return {
         'value': value,
-        'step': numeric_step(step[1] + step[2]) if step else None
+        'step': numeric_step(step[1] + step[2]) if step else None,
+        'kind': 'val' if val_loss else 'train',
     }

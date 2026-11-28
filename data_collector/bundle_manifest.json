@@ -1,6 +1,6 @@
 {
   "role": "data_collector",
-  "version": "3.5.16+20261117.03",
+  "version": "3.6.2+20261118.02",
   "entrypoint": "collect.py",
   "files": {
     "README.md": "71ddb199a3e3103bf8a3d96262f8b2730064e2b03653831193dfe2c7af876ee3",
@@ -18,9 +18,9 @@
     "vendor/lerobot_robot_seeed_b601/config_bi_seeed_b601_dm_follower.py": "a3c08d81871b16a36688ec74e57670152afa9f08cf19a0bfa9c09381dd53f25d",
     "vendor/lerobot_robot_seeed_b601/config_seeed_b601_dm_follower.py": "52d7140dfe3e971228bc79c8fea9c0dc747f2cd113348da21a0e721cc0c4d5b0",
     "vendor/lerobot_robot_seeed_b601/config_seeed_b601_rs_follower.py": "ae0539a7cb113b8532679620079e3dfaf52e354f40eb3ad1e6e681a8ec9487c8",
-    "vendor/lerobot_robot_seeed_b601/coordinated_shutdown.py": "92c6da09a7fc117fd3e9aa5813ed4e9d4c130c2597f7d408ed38aee02a6db19c",
+    "vendor/lerobot_robot_seeed_b601/coordinated_shutdown.py": "1928f3d571e448376557f466cc72b627dc31ca1a0f68cb1635bafbc02d21f62f",
     "vendor/lerobot_robot_seeed_b601/gravity.py": "e48f0293b8cb255a63ba21930d1a5a079c49557f5e1e67bfc6305a73ee661237",
-    "vendor/lerobot_robot_seeed_b601/homing_profile.py": "66cf65717766e92dc6a6f99bf76fe5d184818edd8d12c3d75f8c25544ccf19b2",
+    "vendor/lerobot_robot_seeed_b601/homing_profile.py": "2f4560bfbe843653d676924eedda3a4030fe45680474ea372c141cfe297d525f",
     "vendor/lerobot_robot_seeed_b601/mode_safety.py": "f75e5c3569bf9d92ba9ddf04cec1fbf34f9a885d5959eb8895cda400369a587a",
     "vendor/lerobot_robot_seeed_b601/seeed_b601_dm_follower.py": "f480b8fbfaf2f9f4fcfb7053c57b031d33f50bbe17b861269de7c4b29cdf5c6d",
     "vendor/lerobot_robot_seeed_b601/seeed_b601_follower.py": "3526c9d74fabc5d80b98e1669b6ba133fd334cb20156b9710dc4f96d05cdda9a",

@@ -2,14 +2,18 @@
 import math
 import time
 from .motor_mode import ensure_mode_checked
-from .homing_profile import trajectory, HOME_SPEED_RAD_S
+from .homing_profile import (
+    trajectory, HOME_SPEED_RAD_S, HOME_MAX_SPEED_RAD_S,
+    HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
+    HOME_FOLLOWING_ERROR_SAMPLES,
+)
 
 def home_arm(bus, motors, *, position_mode, force_mode, ratio=.12,
              speed=HOME_SPEED_RAD_S, sleep=time.sleep, clock=time.monotonic, log=print, publish=None, sync=None):
     """Use raw motor radians and the follower's established two-stage order."""
     if set(motors) != set(range(1, 8)):
         raise ValueError('收工要求完整的六轴与夹爪反馈（CAN ID 1～7）')
-    if not .01 <= ratio <= 1 or not 0 < speed <= .3:
+    if not .01 <= ratio <= 1 or not 0 < speed <= HOME_MAX_SPEED_RAD_S:
         raise ValueError('无效的归零速度或夹爪力矩比例')
 
     def read():
@@ -52,9 +56,9 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=.12,
         if sync: sync.check()
         for i, motor in motors.items():
             if i == 7:
-                motor.send_force_pos(target[i], speed, ratio)
+                motor.send_force_pos(target[i], HOME_COMMAND_SPEED_RAD_S, ratio)
             else:
-                motor.send_pos_vel(target[i], speed)
+                motor.send_pos_vel(target[i], HOME_COMMAND_SPEED_RAD_S)
 
     states = read()
     if any(abs(s.pos) > 4*math.pi for s in states.values()):
@@ -81,11 +85,21 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=.12,
         def hold():
             read(); send(target)
         duration=sync.movement_duration(start,[0.]*len(active),speed=speed,hold=hold) if sync else 2.
+        following_error_samples=0
         for interval, point in trajectory(start,[0.]*len(active),speed=speed,hz=30,min_duration=duration):
             states=read()
-            if any(abs(states[i].pos-previous[i])>.10 for i in active):
+            errors={i:abs(states[i].pos-previous[i]) for i in active}
+            largest=max(errors.values())
+            following_error_samples=following_error_samples+1 if largest>HOME_FOLLOWING_ERROR_RAD else 0
+            if following_error_samples>=HOME_FOLLOWING_ERROR_SAMPLES:
+                worst_joint=max(errors,key=errors.get)
                 send({i:state.pos for i,state in states.items()})
-                raise RuntimeError(f'{label}归零未到位，跟踪误差超过 0.10 rad；已停止继续收回')
+                raise RuntimeError(
+                    f'{label}归零未到位，电机 {worst_joint} 连续 '
+                    f'{HOME_FOLLOWING_ERROR_SAMPLES} 次跟踪误差超过 '
+                    f'{HOME_FOLLOWING_ERROR_RAD:.2f} rad（实测 {largest:.2f} rad）；'
+                    '已停止继续收回'
+                )
             for i,value in zip(active,point):target[i]=value
             send(target);previous=dict(target);sleep(interval)
         settled=0; deadline=clock()+6

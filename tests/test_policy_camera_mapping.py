@@ -33,6 +33,19 @@ class PolicyCameraMappingTests(unittest.TestCase):
         self.cfg['cameras']=[{'name':'top','index_or_path':0}]
         cameras=main.eval_policy_cameras(self.cfg,self.model(['left_cam0']))
         self.assertEqual(cameras[0]['name'],'cam0')
+    def test_legacy_chinese_act_keys_match_current_english_feature_names(self):
+        self.cfg['cameras']=[
+            {'name':'left','feature_name':'left','index_or_path':4},
+            {'name':'depth','feature_name':'depth','index_or_path':0},
+            {'name':'right','feature_name':'right','index_or_path':6},
+        ]
+        cameras=main.eval_policy_cameras(
+            self.cfg,
+            self.model(['left_左','left_深度相机','left_右']),
+        )
+        self.assertEqual([c['name'] for c in cameras],['左','深度相机','右'])
+        self.assertEqual([c['feature_name'] for c in cameras],['左','深度相机','右'])
+        self.assertEqual([c['index_or_path'] for c in cameras],[4,0,6])
 
 
 if __name__=='__main__':unittest.main()

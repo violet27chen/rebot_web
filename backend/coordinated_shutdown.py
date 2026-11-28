@@ -27,9 +27,15 @@ import threading
 import time
 
 try:
-    from .homing_profile import HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2
+    from .homing_profile import (
+        HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+    )
 except ImportError:
-    from homing_profile import HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2
+    from homing_profile import (
+        HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+    )
 
 
 class ShutdownCancelled(RuntimeError):
@@ -93,7 +99,6 @@ class ShutdownGroup:
             generation = self.generation
             self.values.setdefault(generation, []).append(value)
             self.arrivals += 1
-            # 最后一个到达的线程：计算结果并翻转代数，唤醒所有等待者
             if self.arrivals == self.participants:
                 result = self.results[generation] = max(self.values.pop(generation))
                 self.arrivals = 0
@@ -101,7 +106,7 @@ class ShutdownGroup:
                 self.condition.notify_all()
                 return result
 
-        # 先到达的线程：循环等待对侧到达，等待期间持续执行保持回调
+   
         while True:
             self.check()
             with self.condition:
@@ -109,9 +114,9 @@ class ShutdownGroup:
                     return self.results[generation]
                 self.condition.wait(0.03)
             self.check()
-            if time.monotonic() >= deadline:
+            if time.monotonic() > deadline:
                 self.abort()
-                raise TimeoutError('等待另一臂收工超时，未进入下一阶段或失能')
+                raise TimeoutError('双臂收工等待对侧到达检查点超时')
             if hold is not None:
                 hold()
 
@@ -131,7 +136,7 @@ class ShutdownGroup:
         """
         if len(start) != len(target) or not start or not all(math.isfinite(v) for v in (*start, *target)):
             raise ValueError('双臂收工需要完整的有限实测角度')
-        if not (0 < speed <= 0.3) or not (0 < acceleration <= 0.4):
+        if not (0 < speed <= HOME_MAX_SPEED_RAD_S) or not (0 < acceleration <= HOME_MAX_ACCEL_RAD_S2):
             raise ValueError('双臂收工速度或加速度无效')
         delta = max(abs(a - b) for a, b in zip(start, target))
         duration = max(2.0, 1.875 * delta / speed, math.sqrt((10 / math.sqrt(3)) * delta / acceleration))
@@ -157,7 +162,7 @@ def parallel_shutdown(items, operation, *, checkpoint_count=None):
 
     def run(item):
         try:
-            operation(item, group)
+            operation(item,group)
             group.check()
         except BaseException:
             group.abort()

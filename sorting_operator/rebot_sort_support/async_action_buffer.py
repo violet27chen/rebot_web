@@ -133,6 +133,121 @@ class ActionBuffer:
             count += 1
         return count
 
+    def needs_prediction(self, tick, lead):
+        """Return whether another chunk should be submitted for this buffer."""
+        return self.remaining(tick) <= max(0, int(lead))
+
+
+class FullActionChunkBuffer:
+    """Prefetch complete action chunks without truncating their learned prefix.
+
+    Time-aligned suffix stitching is useful for low-latency ACT policies, but a
+    large VLA can spend most of a chunk's duration in inference.  Executing only
+    the unclaimed suffix removes the learned approach/contact phase.  This queue
+    keeps one active chunk plus one prefetched chunk and switches at a boundary
+    from action zero.
+    """
+
+    def __init__(self, dimension, fps, max_age=1.5):
+        self.dimension = int(dimension)
+        self.fps = float(fps)
+        self.max_age = float(max_age)
+        self.reset()
+
+    def reset(self):
+        self.generation = getattr(self, "generation", 0) + 1
+        self.active = None
+        self.prefetched = None
+        self.last_request = -1
+        self.stale_chunks = 0
+        self.activated_chunks = 0
+        self.last_accepted_steps = 0
+
+    @staticmethod
+    def _position(item, tick):
+        return tick - item["start_tick"]
+
+    def _remaining(self, tick):
+        if self.active is None:
+            return 0
+        offset = self._position(self.active, tick)
+        if offset < 0:
+            return len(self.active["actions"]) - offset
+        return max(0, len(self.active["actions"]) - offset)
+
+    def _activate(self, item, tick):
+        self.active = {
+            "generation": item["generation"],
+            "request_id": item["request_id"],
+            "observed_at": item["observed_at"],
+            "start_tick": int(tick),
+            "actions": item["actions"],
+        }
+        self.prefetched = None
+        self.activated_chunks += 1
+
+    def _validated(self, result, now, tick):
+        if result["generation"] != self.generation or result["request_id"] <= self.last_request:
+            return None
+        age = now - result["observed_at"]
+        if age < 0 or age > self.max_age:
+            self.stale_chunks += 1
+            return None
+        values = np.asarray(result["actions"], dtype=np.float32)
+        if (values.ndim != 2 or values.shape[0] < 1 or
+                values.shape[1] != self.dimension or not np.isfinite(values).all()):
+            raise AsyncActionError("异步策略返回的动作维度或数值无效")
+        return {
+            "generation": result["generation"],
+            "request_id": result["request_id"],
+            "observed_at": result["observed_at"],
+            "start_tick": int(tick),
+            "actions": values,
+        }
+
+    def put(self, result, now, tick):
+        item = self._validated(result, now, tick)
+        if item is None:
+            return False
+        self.last_request = item["request_id"]
+        self.last_accepted_steps = len(item["actions"])
+        if self.active is None or self._remaining(tick) == 0:
+            self._activate(item, tick)
+        else:
+            self.prefetched = item
+        return True
+
+    def put_synchronous(self, result, now, tick):
+        item = self._validated(result, now, tick)
+        if item is None:
+            return False
+        self.last_request = item["request_id"]
+        self.last_accepted_steps = len(item["actions"])
+        self._activate(item, tick)
+        return True
+
+    def take(self, tick):
+        if self.active is not None:
+            offset = self._position(self.active, tick)
+            actions = self.active["actions"]
+            if 0 <= offset < len(actions):
+                return actions[offset].copy()
+            if offset < len(actions):
+                return None
+            self.active = None
+        if self.prefetched is not None:
+            self._activate(self.prefetched, tick)
+            return self.active["actions"][0].copy()
+        return None
+
+    def remaining(self, tick):
+        return self._remaining(tick)
+
+    def needs_prediction(self, tick, lead):
+        if self.prefetched is not None:
+            return False
+        return self._remaining(tick) <= max(0, int(lead))
+
 
 def limit_action(target, measured, previous, directions, max_step=2.0, max_jump=30.0, *, joint_names=None, motor_limits=None, max_lead=None, diagnostics=None):
     """

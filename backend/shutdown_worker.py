@@ -5,7 +5,7 @@ B601-DM 机械臂硬件显式安全归零与失能 Worker 进程 (Arm Safe Shutd
 【模块背景与核心安全原则】
 机械臂工作结束或下班“收工”时，若直接切断电机使能（Disable），
 机械臂会在重力作用下从空中猛烈砸落在工作台面上，导致减速器齿轮打齿、工件砸碎甚至造成工伤事故。
-本模块作为独立的子进程执行机械臂的受控分阶段慢速归零与平稳安全失能：
+本模块作为独立的子进程执行机械臂的受控分阶段正常速度归零与平稳安全失能：
 1. 严禁改写零点（Never Alter Zero Calibration）：
    本过程只根据预先标定好的原点执行复位，绝不发送 set_zero 覆写电机编码器或参数。
 2. 双重确认模式回读：
@@ -17,7 +17,7 @@ B601-DM 机械臂硬件显式安全归零与失能 Worker 进程 (Arm Safe Shutd
    - 阶段二：肩部与肘部（2, 3 轴）低速收回，降落大臂；
    - 阶段三：限力夹爪（7 轴）以微弱力矩比例（默认 12% 额定力矩）贴向归零位。
 4. 真实物理到位验证与失能确认：
-   每个阶段均基于 Minimum-Jerk 轨迹插补，并检查跟踪误差（偏差不得超过 0.10 rad）。
+   每个阶段均基于 Minimum-Jerk 轨迹插补，并连续检查跟踪误差（默认 0.25 rad、连续 3 次）。
    最终零位必须连续 8 次采样满足物理静止（|pos| < 0.035 rad, |vel| < 0.08 rad/s）后，
    才下发 disable()，随后必须回读确认 status_code == 0。
 5. 协同双臂并行收工：通过 `parallel_shutdown` 与 `ShutdownGroup` 保持双臂步调一致。
@@ -33,11 +33,19 @@ import time
 
 try:
     from .motor_mode import ensure_mode_checked
-    from .homing_profile import trajectory, HOME_SPEED_RAD_S
+    from .homing_profile import (
+        trajectory, HOME_SPEED_RAD_S, HOME_MAX_SPEED_RAD_S,
+        HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
+        HOME_FOLLOWING_ERROR_SAMPLES,
+    )
     from .coordinated_shutdown import parallel_shutdown
 except ImportError:
     from motor_mode import ensure_mode_checked
-    from homing_profile import trajectory, HOME_SPEED_RAD_S
+    from homing_profile import (
+        trajectory, HOME_SPEED_RAD_S, HOME_MAX_SPEED_RAD_S,
+        HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
+        HOME_FOLLOWING_ERROR_SAMPLES,
+    )
     from coordinated_shutdown import parallel_shutdown
 
 
@@ -52,7 +60,7 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
         position_mode: 手臂关节预期的位置速度控制模式枚举。
         force_mode: 夹爪预期的力位混合控制模式枚举。
         ratio (float, optional): 夹爪收回时的力矩限制比例（0.01~1.0），默认 0.12。
-        speed (float, optional): 归零角速度上限 (rad/s)，默认 0.15 rad/s。
+        speed (float, optional): 归零角速度上限 (rad/s)，默认 0.50 rad/s。
         sleep (callable, optional): 延时函数。
         clock (callable, optional): 单调时钟。
         log (callable, optional): 日志回调。
@@ -65,7 +73,7 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
     """
     if set(motors) != set(range(1, 8)):
         raise ValueError('收工要求完整的六轴与夹爪反馈（CAN ID 1～7）')
-    if not (0.01 <= ratio <= 1.0) or not (0 < speed <= 0.3):
+    if not (0.01 <= ratio <= 1.0) or not (0 < speed <= HOME_MAX_SPEED_RAD_S):
         raise ValueError('无效的归零速度或夹爪力矩比例')
 
     def read():
@@ -114,7 +122,7 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
             if i == 7:
                 motor.send_force_pos(target[i], speed, ratio)
             else:
-                motor.send_pos_vel(target[i], speed)
+                motor.send_pos_vel(target[i], HOME_COMMAND_SPEED_RAD_S)
 
     # 步骤 1：初次状态读取与多圈偏移异常拦截
     states = read()
@@ -146,7 +154,7 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
     ]
 
     for label, active in stages:
-        log(f'[收工] {label}低速归零', flush=True)
+        log(f'[收工] {label}受控归零', flush=True)
         states = read()
         target = {i: state.pos for i, state in states.items()}
         start = [target[i] for i in active]
@@ -160,12 +168,25 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
         duration = sync.movement_duration(start, [0.0] * len(active), speed=speed, hold=hold) if sync else 2.0
 
         # 五次多项式 Minimum-Jerk 轨迹插补
+        following_error_samples = 0
         for interval, point in trajectory(start, [0.0] * len(active), speed=speed, hz=30, min_duration=duration):
             states = read()
-            # 严格跟踪误差保护：若实际物理位置滞后超过 0.10 rad，立即停止并报错
-            if any(abs(states[i].pos - previous[i]) > 0.10 for i in active):
+            errors = {i: abs(states[i].pos - previous[i]) for i in active}
+            largest = max(errors.values())
+            # 单次总线/采样抖动不能终止收工；连续超差才说明受阻或失去跟随。
+            if largest > HOME_FOLLOWING_ERROR_RAD:
+                following_error_samples += 1
+            else:
+                following_error_samples = 0
+            if following_error_samples >= HOME_FOLLOWING_ERROR_SAMPLES:
+                worst_joint = max(errors, key=errors.get)
                 send({i: state.pos for i, state in states.items()})
-                raise RuntimeError(f'{label}归零未到位，跟踪误差超过 0.10 rad；已停止继续收回')
+                raise RuntimeError(
+                    f'{label}归零未到位，电机 {worst_joint} 连续 '
+                    f'{HOME_FOLLOWING_ERROR_SAMPLES} 次跟踪误差超过 '
+                    f'{HOME_FOLLOWING_ERROR_RAD:.2f} rad（实测 {largest:.2f} rad）；'
+                    '已停止继续收回'
+                )
             for i, value in zip(active, point):
                 target[i] = value
             send(target)
@@ -270,7 +291,7 @@ def main():
                 sync=sync
             )
 
-        print('[收工] 所选从臂并行慢速归零；每阶段等待两侧到位后继续，全部确认后失能', flush=True)
+        print('[收工] 所选从臂并行受控归零；每阶段等待两侧到位后继续，全部确认后失能', flush=True)
         parallel_shutdown(sessions, finish)
         print('[收工] 所有从臂归零、失能完成，正在释放串口；可重新连接启动', flush=True)
     except Exception as error:

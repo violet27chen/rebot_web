@@ -27,9 +27,15 @@ import threading
 import time
 
 try:
-    from .homing_profile import HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2
+    from .homing_profile import (
+        HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+    )
 except ImportError:
-    from homing_profile import HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2
+    from homing_profile import (
+        HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+    )
 
 
 class ShutdownCancelled(RuntimeError):
@@ -131,7 +137,7 @@ class ShutdownGroup:
         """
         if len(start) != len(target) or not start or not all(math.isfinite(v) for v in (*start, *target)):
             raise ValueError('双臂收工需要完整的有限实测角度')
-        if not (0 < speed <= 0.3) or not (0 < acceleration <= 0.4):
+        if not (0 < speed <= HOME_MAX_SPEED_RAD_S) or not (0 < acceleration <= HOME_MAX_ACCEL_RAD_S2):
             raise ValueError('双臂收工速度或加速度无效')
         delta = max(abs(a - b) for a, b in zip(start, target))
         duration = max(2.0, 1.875 * delta / speed, math.sqrt((10 / math.sqrt(3)) * delta / acceleration))

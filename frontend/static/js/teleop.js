@@ -5,6 +5,95 @@
   await A.init({ active: "teleop", title: "遥操作", subtitle: "遥操作启停与异步推理" });
   A.attachLogPanel(A.el("logPanel"));
 
+  var recordHover = null;
+  var hoverArms = {};
+  var hoverWs = null;
+  var hoverWsRetry = null;
+  var HOVER_JOINT_LABELS = ["底座旋转", "肩部", "肘部", "腕部俯仰", "腕部偏航", "腕部旋转"];
+  function renderRecordHover(status) {
+    var busy = Boolean(status && status.running);
+    var teleop = busy && status.job && status.job.kind === "teleoperate";
+    var st = A.el("recordHoverStatus"), badge = A.el("teleopAlignBadge");
+    if (!recordHover || !Array.isArray(recordHover.arms) || !recordHover.arms.length) {
+      if (badge) { badge.className = "badge"; badge.textContent = "未标记"; }
+      if (st) st.textContent = "未标记";
+    } else {
+      var maxDiffDeg = -1, worstLabel = "", worstSigned = 0, valid = true;
+      recordHover.arms.forEach(function (item) {
+        var fb = hoverArms[item.side];
+        if (!fb || !Array.isArray(fb.joints) || fb.joints.length < 6 || !Array.isArray(item.positions) || item.positions.length < 6) {
+          valid = false; return;
+        }
+        var sideLabel = item.side === "left" ? "左" : (item.side === "right" ? "右" : item.side);
+        for (var i = 0; i < 6; i++) {
+          var signed = (fb.joints[i] - item.positions[i]) * (180 / Math.PI);
+          var absDiff = Math.abs(signed);
+          if (absDiff > maxDiffDeg) { maxDiffDeg = absDiff; worstSigned = signed; worstLabel = sideLabel + HOVER_JOINT_LABELS[i]; }
+        }
+      });
+      if (!valid || maxDiffDeg < 0) {
+        if (badge) { badge.className = "badge"; badge.textContent = "已标记"; }
+        if (st) st.textContent = "已标记 · " + recordHover.arms.length + " 个从臂 · 等待实时反馈…";
+      } else {
+        var signStr = (worstSigned >= 0 ? "+" : "") + worstSigned.toFixed(1) + "°";
+        if (badge) {
+          badge.className = maxDiffDeg <= 5.0 ? "badge ok" : "badge warn";
+          badge.textContent = maxDiffDeg <= 5.0 ? "已对齐" : ("偏差 " + maxDiffDeg.toFixed(1) + "°");
+        }
+        if (st) st.textContent = "最大偏差 " + maxDiffDeg.toFixed(1) + "°（" + worstLabel + " " + signStr + "）";
+      }
+    }
+    var btnMark = A.el("btnMarkRecordHover"), btnClear = A.el("btnClearRecordHover");
+    if (btnMark) btnMark.disabled = busy && !teleop;
+    if (btnClear) btnClear.disabled = busy || !recordHover;
+  }
+
+  function connectHoverMonitor() {
+    if (hoverWs) { try { hoverWs.close(); } catch (e) {} hoverWs = null; }
+    var proto = location.protocol === "https:" ? "wss://" : "ws://";
+    try {
+      hoverWs = new WebSocket(proto + location.host + "/ws/monitor");
+      hoverWs.onmessage = function (ev) {
+        try {
+          var msg = JSON.parse(ev.data);
+          if (msg && msg.arms) {
+            hoverArms = Object.assign({}, hoverArms, msg.arms);
+            renderRecordHover(A.status());
+          } else if (msg && msg.side && Array.isArray(msg.joints)) {
+            hoverArms[msg.side] = msg;
+            renderRecordHover(A.status());
+          }
+        } catch (e) {}
+      };
+      hoverWs.onclose = function () {
+        hoverWs = null;
+        if (!document.hidden) {
+          clearTimeout(hoverWsRetry);
+          hoverWsRetry = setTimeout(connectHoverMonitor, 1500);
+        }
+      };
+    } catch (e) {}
+  }
+  connectHoverMonitor();
+  window.addEventListener("pagehide", function () {
+    clearTimeout(hoverWsRetry);
+    if (hoverWs) { try { hoverWs.close(); } catch (e) {} hoverWs = null; }
+  });
+
+  async function changeRecordHover(clear) {
+    var response = await A.api.post("/api/record/hover", { clear: clear });
+    recordHover = response.marker;
+    renderRecordHover(A.status());
+    A.ok(clear ? "已清除悬停位" : "已标记当前从臂姿态", "#telAlert");
+  }
+
+  A.click("btnMarkRecordHover", function () {
+    A.action(function () { return changeRecordHover(false); }, "#telAlert");
+  });
+  A.click("btnClearRecordHover", function () {
+    A.action(function () { return changeRecordHover(true); }, "#telAlert");
+  });
+
   function ckptLabel(p) {
     return String(p || "").replace(/^outputs\/train\//, "").replace(/\/pretrained_model$/, "");
   }
@@ -46,6 +135,8 @@
     A.el("cmdPreview").textContent = "正在生成命令预览…";
     try {
       var c = await A.api.get("/api/config");
+      recordHover = c.record_hover || null;
+      renderRecordHover(A.status());
       A.fillForm(A.el("asyncForm"), c.async_inference);
       await loadCkptOptions(A.q('#asyncForm [name="model_path"]'), c.async_inference && c.async_inference.model_path);
 
@@ -102,9 +193,18 @@
     });
   });
 
+  A.onStatus(function (status) {
+    renderRecordHover(status);
+  });
   await loadConfig();
   var asyncBind = A.autosave.form('asyncForm','async_inference');
   if (asyncBind && asyncBind.accept) asyncBind.accept();
   try { await A.autosave.preferences(['logAuto'], 'teleop'); } catch (e) {}
-  A.autosave.onConfig(function(){A.commandPreview('teleoperate','#cmdPreview');});
+  A.autosave.onConfig(function (config) {
+    if (config && Object.prototype.hasOwnProperty.call(config, "record_hover")) {
+      recordHover = config.record_hover;
+      renderRecordHover(A.status());
+    }
+    A.commandPreview('teleoperate','#cmdPreview');
+  });
 })();

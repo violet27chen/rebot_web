@@ -1,12 +1,17 @@
 """Exercise scheduling and real process IPC with simulated feedback, no devices."""
+import json
 import math
 import os
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from multiprocessing import shared_memory
 from types import SimpleNamespace as NS
 import numpy as np
-from backend.async_action_buffer import ActionBuffer, AsyncActionError, limit_action
+from backend.async_action_buffer import (
+    ActionBuffer, AsyncActionError, FullActionChunkBuffer, limit_action,
+)
 from backend.async_act_runtime import AsyncACTPolicy, hold_feedback
 
 
@@ -52,6 +57,11 @@ class BufferTests(unittest.TestCase):
         self.assertTrue(self.buffer.put(new,10.1,0))
         self.assertFalse(self.buffer.put(new,10.2,0))
         self.assertEqual(self.buffer.stale_chunks,1)
+    def test_synchronous_chunk_starts_at_response_tick_without_mutating_result(self):
+        result=self.chunk(start=0, value=1)
+        self.assertTrue(self.buffer.put_synchronous(result,10.1,6))
+        np.testing.assert_allclose(self.buffer.take(6),[1,1])
+        self.assertEqual(result['start_tick'],0)
     def test_invalid_predictions_and_jump_are_rejected(self):
         bad=self.chunk();bad['actions'][0,0]=float('nan')
         with self.assertRaises(AsyncActionError):self.buffer.put(bad,10.1,0)
@@ -68,6 +78,89 @@ class BufferTests(unittest.TestCase):
         np.testing.assert_allclose(measured,[-12,10]);np.testing.assert_allclose(dirs,[-1,-6])
         right.motors['gripper'].get_state=lambda:None
         with self.assertRaises(AsyncActionError):hold_feedback(right,['gripper.pos'])
+
+
+class FullActionChunkBufferTests(unittest.TestCase):
+    def setUp(self):
+        self.buffer = FullActionChunkBuffer(2, 30, max_age=1.5)
+
+    def chunk(self, request, value, observed_at=10.):
+        return {
+            'generation': self.buffer.generation,
+            'request_id': request,
+            'start_tick': 0,
+            'observed_at': observed_at,
+            'actions': np.full((10, 2), value, dtype=np.float32),
+        }
+
+    def test_latency_does_not_discard_the_learned_prefix(self):
+        chunk = self.chunk(1, 1)
+        self.assertTrue(self.buffer.put(chunk, 10.6, 20))
+        np.testing.assert_allclose(self.buffer.take(20), [1, 1])
+        self.assertEqual(self.buffer.remaining(20), 10)
+
+    def test_prefetch_waits_and_switches_from_action_zero(self):
+        self.assertTrue(self.buffer.put(self.chunk(1, 1), 10.1, 0))
+        for tick in range(4):
+            np.testing.assert_allclose(self.buffer.take(tick), [1, 1])
+        self.assertTrue(self.buffer.needs_prediction(4, 6))
+        self.assertTrue(self.buffer.put(self.chunk(2, 2), 10.2, 5))
+        self.assertFalse(self.buffer.needs_prediction(5, 6))
+        for tick in range(4, 10):
+            np.testing.assert_allclose(self.buffer.take(tick), [1, 1])
+        np.testing.assert_allclose(self.buffer.take(10), [2, 2])
+        self.assertEqual(self.buffer.activated_chunks, 2)
+        self.assertEqual(self.buffer.last_accepted_steps, 10)
+
+    def test_stale_and_old_generation_chunks_never_activate(self):
+        self.assertFalse(self.buffer.put(self.chunk(1, 1, observed_at=8.), 10., 0))
+        self.assertEqual(self.buffer.stale_chunks, 1)
+        old = self.chunk(2, 2)
+        self.buffer.reset()
+        self.assertFalse(self.buffer.put(old, 10.1, 0))
+        self.assertEqual(self.buffer.stale_chunks, 0)
+        self.assertIsNone(self.buffer.take(0))
+
+    def test_async_align_obs_tick_skips_stale_prefix_without_rewind(self):
+        buf = FullActionChunkBuffer(2, 25, max_age=1.5, align_obs_tick=True, blend_steps=4)
+        c1 = {
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'observed_at': 10.0,
+            'actions': np.repeat(np.arange(50, dtype=np.float32)[:, None], 2, axis=1),
+        }
+        self.assertTrue(buf.put(c1, 10.1, 0))
+        for t in range(50):
+            act = buf.take(t)
+            if t == 48:
+                self.assertTrue(buf.needs_prediction(48, 15))
+                c2 = {
+                    'generation': buf.generation,
+                    'request_id': 2,
+                    'start_tick': 35,
+                    'observed_at': 11.4,
+                    'actions': np.repeat(np.arange(35, 85, dtype=np.float32)[:, None], 2, axis=1),
+                }
+                self.assertTrue(buf.put(c2, 11.8, 48))
+        np.testing.assert_allclose(act, [49.0, 49.0])
+
+        act50 = buf.take(50)
+        self.assertEqual(buf.remaining(50), 35)
+        self.assertGreaterEqual(float(act50[0]), 49.0)
+        self.assertLessEqual(float(act50[0]), 50.0)
+        np.testing.assert_allclose(buf.take(54), [54.0, 54.0])
+
+        sync_chunk = {
+            'generation': buf.generation,
+            'request_id': 3,
+            'start_tick': 80,
+            'observed_at': 13.0,
+            'actions': np.full((50, 2), 60.0, dtype=np.float32),
+        }
+        self.assertTrue(buf.put_synchronous(sync_chunk, 13.5, 100))
+        self.assertEqual(buf.remaining(100), 50)
+        np.testing.assert_allclose(buf.take(104), [60.0, 60.0])
 
 
 class ProcessTests(unittest.TestCase):
@@ -104,6 +197,30 @@ class ProcessTests(unittest.TestCase):
         result=p.predict({'observation.state':np.zeros(2,np.float32)})
         self.assertTrue(p.failed);self.assertTrue(p.events['stop_recording'])
         self.assertEqual(result[0,0],5)
+
+    def test_periodic_joint_diagnostics_include_policy_command_and_feedback(self):
+        p=self.policy(delay=.01)
+        observation={'observation.state':np.zeros(2,np.float32)}
+        p.predict(observation)
+        time.sleep(.04)
+        p.feedback_lead_deg=.05
+        p.last_log=-math.inf
+        output=StringIO()
+        with redirect_stdout(output):
+            p.predict(observation)
+
+        line=next(line for line in output.getvalue().splitlines() if '逐关节诊断 · ' in line)
+        diagnostics=json.loads(line.split('逐关节诊断 · ',1)[1])
+        self.assertTrue(diagnostics['lead_limited'])
+        self.assertEqual(
+            diagnostics['joints']['shoulder_pan.pos'],
+            {
+                'policy_target_action_deg':0.1,
+                'limited_command_action_deg':0.05,
+                'measured_action_deg':0.0,
+                'following_error_motor_deg':-0.05,
+            },
+        )
 
 
 if __name__=='__main__':unittest.main()

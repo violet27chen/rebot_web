@@ -1,0 +1,22 @@
+{
+  "base_model": "lerobot/lingbot_vla_v2_base",
+  "base_revision": "32d0a32a881c351d28b6c970ab4ecbc119d29e79",
+  "dataset_dir": "/data/datasets/all_1",
+  "repo_id": "local/all_1",
+  "output_dir": "/models/rebot/lingbot_vla_v2_parcel_v1",
+  "gpus": 8,
+  "batch_size": 1,
+  "grad_accum": 4,
+  "steps": 20000,
+  "learning_rate": 1e-05,
+  "mode": "lora",
+  "lora_rank": 16,
+  "n_action_steps": 16,
+  "workers": 4,
+  "save_freq": 1000,
+  "camera_map": {
+    "observation.images.left_深度相机": "observation.images.camera_top",
+    "observation.images.left_左": "observation.images.camera_wrist_left",
+    "observation.images.left_右": "observation.images.camera_wrist_right"
+  }
+}

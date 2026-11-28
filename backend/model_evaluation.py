@@ -14,7 +14,7 @@ import json
 import math
 from pathlib import Path
 
-from backend.training import prepare_finetune
+from backend.training import is_wallx_checkpoint, local_policy, prepare_finetune
 
 
 def prepare_evaluation(params, root, cache_root):
@@ -71,6 +71,61 @@ def prepare_evaluation(params, root, cache_root):
         'batch_size': batch,
         'device': device,
         'video_backend': str(params.get('video_backend') or 'pyav')
+    }
+
+
+def prepare_wallx_evaluation(params, root, cache_root):
+    """Validate a native Wall-X checkpoint and recorded LeRobot dataset."""
+    source = str(params.get('base_model') or '').strip()
+    if not source:
+        raise ValueError('请先选择 Wall-OSS-0.5 检查点')
+    model = local_policy(source, root)
+    if model is None or not is_wallx_checkpoint(model):
+        raise ValueError('所选路径不是完整的 Wall-OSS-0.5 原生检查点')
+
+    dataset = Path(params.get('dataset_dir') or Path(cache_root) / str(params.get('repo_id') or '')).expanduser()
+    if not dataset.is_absolute():
+        dataset = Path(root) / dataset
+    info = json.loads((dataset / 'meta/info.json').read_text('utf-8'))
+    if int(info.get('total_episodes') or 0) < 2:
+        raise ValueError('Wall-X 离线评估至少需要两个剧集，以便使用留出验证集')
+    features = info.get('features') or {}
+    for key in ('action', 'observation.state'):
+        if list((features.get(key) or {}).get('shape') or []) != [14]:
+            raise ValueError(f'Wall-X 评估数据 {key} 必须为 14 维 B601 关节契约')
+    cameras = [key for key in features if key.startswith('observation.images.')]
+    if len(cameras) != 3:
+        raise ValueError('Wall-X 评估数据必须包含顶部、左腕、右腕三路相机')
+
+    episodes = params.get('episodes')
+    if isinstance(episodes, str):
+        episodes = [item.strip() for item in episodes.split(',') if item.strip()]
+    if episodes:
+        raise ValueError('Wall-X 离线评估固定使用训练配置的留出剧集，请将剧集编号留空')
+
+    samples = int(params.get('max_samples') or 200)
+    batch = int(params.get('batch_size') or 1)
+    if not (1 <= samples <= 10000) or not (1 <= batch <= 8):
+        raise ValueError('Wall-X 最多采样帧数应为 1–10000，批大小应为 1–8')
+    try:
+        split = float(params.get('train_test_split') or 0.95)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Wall-X 留出比例无效') from exc
+    if not math.isfinite(split) or not 0 < split < 1:
+        raise ValueError('Wall-X 留出比例必须在 0 到 1 之间')
+
+    return {
+        'base_model': str(model),
+        'dataset_dir': str(dataset.resolve()),
+        'repo_id': str(params.get('repo_id') or dataset.name),
+        'episodes': None,
+        'max_samples': samples,
+        'batch_size': batch,
+        'max_batches': max(1, math.ceil(samples / batch)),
+        'train_test_split': split,
+        'device': 'cuda',
+        'video_backend': str(params.get('video_backend') or 'pyav'),
+        'policy_type': 'wallx',
     }
 
 

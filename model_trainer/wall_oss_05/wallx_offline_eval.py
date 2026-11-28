@@ -8,6 +8,7 @@ local dataset and processor files, then writes a JSON report and plots.
 from __future__ import annotations
 
 import argparse
+from copy import copy
 import json
 import logging
 import os
@@ -140,6 +141,8 @@ def main(argv=None):
         raise FileNotFoundError(wallx_dir)
     if args.max_batches < 1 or args.batch_size < 1:
         raise ValueError("max-batches 和 batch-size 必须为正整数")
+    if not 0 < args.train_test_split < 1:
+        raise ValueError("train-test-split 必须在 0 到 1 之间")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
@@ -166,6 +169,9 @@ def main(argv=None):
     config.model.processor_path = str(checkpoint)
     config.model.pretrained_path = str(checkpoint)
     config.data.norm_stats_path = str(checkpoint / "norm_stats.json")
+    source_dataset_config = config.data.lerobot_config or {}
+    checkpoint_validation = source_dataset_config.get("validation_episodes")
+    split_ratio = args.train_test_split
     config.data.lerobot_config = {
         # Normalizer modules use repo_id as a PyTorch module name. Keep the
         # logical name free of dots while retaining the real local root.
@@ -183,8 +189,31 @@ def main(argv=None):
             raw_data = raw_yaml.setdefault("data", {})
             raw_data["overfit_single_episode"] = True
             raw_data["overfit_episode"] = args.overfit_episode
+        expected_episodes = [args.overfit_episode]
+    else:
+        episode_count = json.loads((dataset_root / "meta/info.json").read_text())["total_episodes"]
+        if checkpoint_validation is None:
+            expected_episodes = list(range(int(episode_count * split_ratio), episode_count))
+        else:
+            scope = source_dataset_config.get("episodes") or list(range(episode_count))
+            if (
+                not checkpoint_validation
+                or len(set(checkpoint_validation)) != len(checkpoint_validation)
+                or not set(checkpoint_validation).issubset(scope)
+                or not set(scope).issubset(range(episode_count))
+            ):
+                raise ValueError("检查点的验证回合与本地数据集不匹配")
+            expected_episodes = sorted(checkpoint_validation)
+            heldout = set(expected_episodes)
+            training_episodes = sorted(set(scope) - heldout)
+            if not training_episodes:
+                raise ValueError("检查点的验证回合划分没有剩余训练回合")
+            config.data.lerobot_config["episodes"] = training_episodes + expected_episodes
+            split_ratio = len(training_episodes) / len(config.data.lerobot_config["episodes"])
+            if int(len(config.data.lerobot_config["episodes"]) * split_ratio) != len(training_episodes):
+                split_ratio = (len(training_episodes) + 0.5) / len(config.data.lerobot_config["episodes"])
     config.data.key_mappings["camera"] = local_camera_mapping(config, dataset_root)
-    config.data.train_test_split = args.train_test_split
+    config.data.train_test_split = split_ratio
     config.data.num_workers = 0
     config.hyperparams.batch_size_per_gpu = args.batch_size
 
@@ -226,6 +255,27 @@ def main(argv=None):
     val_loader = dataset.get_val_dataloader()
     if val_loader is None:
         raise ValueError("数据配置没有生成验证集")
+    validation_dataset = val_loader.dataset._dataset
+    actual_episodes = getattr(validation_dataset, "episodes", None)
+    if actual_episodes is None or list(actual_episodes) != expected_episodes:
+        raise ValueError(
+            f"验证回合与指定划分不一致：预期 {expected_episodes}，实际 {actual_episodes}。"
+            "请使用按完整回合划分的 Wall-X 加载器。"
+        )
+    camera_slots = config.data.key_mappings["camera"]
+    sample = validation_dataset[0]
+    views, *_ = val_loader.dataset._vision_preprocess(sample)
+    if len(views) != len(camera_slots):
+        raise ValueError("送入模型的图像数量与相机槽位不一致")
+    single_view = copy(val_loader.dataset)
+    for image, (key, slot) in zip(views, camera_slots.items()):
+        single_view._cam_key_mapping = {key: slot}
+        try:
+            reference, *_ = single_view._vision_preprocess(sample)
+        except KeyError as error:
+            raise ValueError("Wall-X 图像加载仍按数据集元数据排序，请同步相机顺序修复") from error
+        if not np.array_equal(np.asarray(image), np.asarray(reference[0])):
+            raise ValueError(f"Wall-X 验证样本的相机图像与提示词槽位不一致：{slot}")
     action_dim = int(model.action_preprocessor.action_dim)
     horizon = int(config.task.action_horizon_flow)
     log.info(
@@ -235,6 +285,8 @@ def main(argv=None):
         horizon,
         dataset_root,
     )
+    log.info("verified validation episodes: %s", expected_episodes)
+    log.info("verified camera slots: %s", list(camera_slots.values()))
 
     total_abs = 0.0
     total_sq = 0.0
@@ -401,9 +453,11 @@ def main(argv=None):
         "model_path": str(checkpoint),
         "dataset_root": str(dataset_root),
         "split": {
-            "train_test_split": args.train_test_split,
-            "validation_episodes": "last episodes after split",
+            "train_test_split": split_ratio,
+            "validation_episodes": expected_episodes,
         },
+        "camera_slots": camera_slots,
+        "observation_windows": sum(item["prediction_shape"][0] for item in batches),
         "samples": total_values // REAL_ACTION_DIM,
         "action_values": total_values,
         "real_action_dim": REAL_ACTION_DIM,

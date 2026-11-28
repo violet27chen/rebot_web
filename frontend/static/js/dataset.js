@@ -5,6 +5,92 @@
   await A.init({ active: "dataset", title: "训练数据", subtitle: "数据采集与数据集管理" });
   A.attachLogPanel(A.el("logPanel"));
 
+  var recordHover = null;
+  var hoverArms = {};
+  var hoverWs = null;
+  var hoverWsRetry = null;
+  var HOVER_JOINT_LABELS = ["底座旋转", "肩部", "肘部", "腕部俯仰", "腕部偏航", "腕部旋转"];
+  function renderHoverAlign() {
+    var badge = A.el("hoverAlignBadge"), text = A.el("hoverAlignText");
+    if (!badge || !text) return;
+    if (!recordHover || !Array.isArray(recordHover.arms) || !recordHover.arms.length) {
+      badge.className = "badge";
+      badge.textContent = "未标记";
+      text.textContent = "未设置悬停标记位（可去「遥操作」页一键标记）";
+      return;
+    }
+    var maxDiffDeg = -1, worstLabel = "", worstSigned = 0, valid = true;
+    recordHover.arms.forEach(function (item) {
+      var fb = hoverArms[item.side];
+      if (!fb || !Array.isArray(fb.joints) || fb.joints.length < 6 || !Array.isArray(item.positions) || item.positions.length < 6) {
+        valid = false;
+        return;
+      }
+      var sideLabel = item.side === "left" ? "左" : (item.side === "right" ? "右" : item.side);
+      for (var i = 0; i < 6; i++) {
+        var signed = (fb.joints[i] - item.positions[i]) * (180 / Math.PI);
+        var absDiff = Math.abs(signed);
+        if (absDiff > maxDiffDeg) {
+          maxDiffDeg = absDiff;
+          worstSigned = signed;
+          worstLabel = sideLabel + HOVER_JOINT_LABELS[i];
+        }
+      }
+    });
+    if (!valid || maxDiffDeg < 0) {
+      badge.className = "badge";
+      badge.textContent = "已标记";
+      text.textContent = "已保存标记位 · 等待实时关节反馈…";
+      return;
+    }
+    var signStr = (worstSigned >= 0 ? "+" : "") + worstSigned.toFixed(1) + "°";
+    if (maxDiffDeg <= 5.0) {
+      badge.className = "badge ok";
+      badge.textContent = "已对齐";
+      text.textContent = "最大偏差 " + maxDiffDeg.toFixed(1) + "°（" + worstLabel + " " + signStr + "）· 可直接采集";
+    } else {
+      badge.className = "badge warn";
+      badge.textContent = "未对齐";
+      text.textContent = "最大偏差 " + maxDiffDeg.toFixed(1) + "°（" + worstLabel + " " + signStr + " · 合到 ±5° 内变绿灯）";
+    }
+  }
+
+  function connectHoverMonitor() {
+    if (hoverWs) { try { hoverWs.close(); } catch (e) {} hoverWs = null; }
+    var proto = location.protocol === "https:" ? "wss://" : "ws://";
+    try {
+      hoverWs = new WebSocket(proto + location.host + "/ws/monitor");
+      hoverWs.onmessage = function (ev) {
+        try {
+          var msg = JSON.parse(ev.data);
+          if (msg && msg.arms) {
+            hoverArms = Object.assign({}, hoverArms, msg.arms);
+            renderHoverAlign();
+          } else if (msg && msg.side && Array.isArray(msg.joints)) {
+            hoverArms[msg.side] = msg;
+            renderHoverAlign();
+          }
+        } catch (e) {}
+      };
+      hoverWs.onclose = function () {
+        hoverWs = null;
+        if (!document.hidden) {
+          clearTimeout(hoverWsRetry);
+          hoverWsRetry = setTimeout(connectHoverMonitor, 1500);
+        }
+      };
+    } catch (e) {}
+  }
+  async function pollHoverAlign() {
+    if (!recordHover) { renderHoverAlign(); return; }
+    try {
+      var snap = await A.api.get("/api/monitor/status", 3000);
+      if (snap && snap.arms) hoverArms = Object.assign({}, hoverArms, snap.arms);
+      renderHoverAlign();
+    } catch (e) {}
+  }
+  connectHoverMonitor();
+
   async function loadConfig() {
     var f = A.el("recordForm");
     A.showLoading(f, {
@@ -14,6 +100,10 @@
       var c = await A.api.get("/api/config");
       populateDsWaybillCameras(c.cameras || [], ((c.ui_preferences || {}).dataset || {}).dsWaybillCamSelect);
       A.fillForm(f, c.dataset);
+      recordHover = c.record_hover || null;
+      renderHoverAlign(null);
+      pollHoverAlign();
+      normalizeEpisodeTaskEditor(false);
       A.el("vizRepo").value = c.viz.repo_id || c.dataset.repo_id || "";
       A.el("vizEp").value = c.viz.episode_index || 0;
       A.clearState(f);
@@ -21,6 +111,48 @@
       A.loadError(f, e, loadConfig, { attach: true });
       A.setAlert("#dsAlert", e.message, "err");
     }
+  }
+
+  function normalizeEpisodeTaskEditor(fillMissing, expandSingle) {
+    var area = A.el("episodeTasks");
+    var count = Math.max(1, Number((A.el("dsNumEpisodes") || {}).value || 1));
+    var fallback = String((A.el("dsSingleTask") || {}).value || "").trim();
+    var raw = String(area.value || "");
+    var lines;
+    if (raw.trim().startsWith("[")) {
+      try {
+        var parsed = JSON.parse(raw);
+        lines = Array.isArray(parsed) ? parsed.map(String) : [raw];
+      } catch (error) {
+        lines = raw.split(/\r?\n/);
+      }
+    } else {
+      lines = raw.split(/\r?\n/);
+    }
+    if (lines.length === 1 && !lines[0].trim() && !raw) lines = [];
+    if (expandSingle && lines.length === 1 && lines[0].trim()) {
+      lines = Array(count).fill(lines[0].trim());
+    }
+    if (!fillMissing && !expandSingle) {
+      area.value = lines.join("\n");
+      return;
+    }
+    while (lines.length < count) lines.push(fillMissing && fallback ? fallback : "");
+    if (lines.length > count) lines = lines.slice(0, count);
+    if (fillMissing) {
+      lines = lines.map(function (line) { return line.trim() || fallback; });
+    }
+    area.value = lines.join("\n");
+  }
+
+  if (A.el("btnInitEpisodeTasks")) {
+    A.click("btnInitEpisodeTasks", function () {
+      normalizeEpisodeTaskEditor(true, true);
+      A.ok("已按剧集数补齐逐回合任务描述", "#dsAlert");
+    });
+  }
+  if (A.el("dsNumEpisodes")) {
+    A.change("dsNumEpisodes", function () { normalizeEpisodeTaskEditor(false); });
   }
 
   /* ---------------- 采集页：快递单号自动识别（仅显示状态与数量，采集不保存单号） ---------------- */
@@ -68,7 +200,7 @@
     } else {
       box.style.borderColor = "var(--border,#e2e8f0)";
       box.style.background = "var(--bg-subtle,rgba(148,163,184,0.06))";
-      txt.textContent = "📦 快递单号：正在自动扫描面单…（本轮已扫 " + dsSessionCodes.size + " 个）";
+      txt.textContent = "快递单号：正在自动扫描面单…（本轮已扫 " + dsSessionCodes.size + " 个）";
       txt.style.color = "";
       if (meta) {
         meta.textContent = "将快递面单朝向摄像头即可自动识别（采集不保存单号）";
@@ -219,7 +351,7 @@
     var autoIdle = A.el("chkDsIdleScanWaybill") ? A.el("chkDsIdleScanWaybill").checked : true;
     var st = A.status();
     var isRunning = Boolean(recModal.active || (st && st.running && st.job && st.job.kind === "record"));
-    if (recModal.active && ["preparing_next", "saving", "reset", "closing"].includes(recModal.phase)) {
+    if (recModal.active && ["preparing_next", "hovering", "aligning", "hover_countdown", "returning", "hover_cooldown", "saving", "reset", "closing"].includes(recModal.phase)) {
       A.el("dsWaybillScanState").textContent = "剧集切换 / 保存中，自动扫码暂缓；不等待扫到单号";
       return;
     }
@@ -458,7 +590,7 @@
           A.el("vizRepo").value = b.dataset.replay;
           A.action(async function () {
             await A.api.post("/api/dataset/replay", {
-              repo_id: b.dataset.replay, episode: Number(A.el("vizEp").value) || 0
+              repo_id: b.dataset.replay, episode: Number(A.el("vizEp").value) || 0, half_speed: A.el("replaySpeed").value === "half", lead_frames: Number(A.el("replayLead").value) || 0
             });
             A.ok("回放任务已启动", "#dsAlert");
           }, "#dsAlert");
@@ -494,7 +626,7 @@
   /* ---------------- 数据采集全过程倒计时模态框 ---------------- */
   var recModal = {
     mask: null, tickTimer: null, active: false,
-    numEpisodes: 1, epTimeS: 30, resetTimeS: 10, repoId: "",
+    numEpisodes: 1, epTimeS: 30, resetTimeS: 10, repoId: "", episodeTasks: [],
     curEp: 1, firstRawEp: null,
     jobId: "", jobStartedAt: 0, sequence: -1, authoritative: false, rawEp: null, rerecord: false,
     hasStarted: false, startupError: "",
@@ -513,6 +645,8 @@
     recModal.repoId = (f && f.elements.repo_id && f.elements.repo_id.value) || "";
     recModal.numEpisodes = Math.max(1, Number((f && f.elements.num_episodes && f.elements.num_episodes.value) || 1));
     recModal.epTimeS = Math.max(1, Number((f && f.elements.episode_time_s && f.elements.episode_time_s.value) || 30));
+    recModal.episodeTasks = String((f && f.elements.episode_tasks && f.elements.episode_tasks.value) || "")
+      .split(/\r?\n/).map(function (line) { return line.trim(); });
     var reset = f && f.elements.reset_time_s && f.elements.reset_time_s.value;
     recModal.resetTimeS = Math.max(0, Number(reset === "" || reset == null ? 10 : reset));
   }
@@ -533,6 +667,7 @@
             '<span id="recModalEpInfo" style="font-weight:600;font-size:15px">剧集 1 / 1</span>' +
             '<span id="recModalTotalInfo" class="muted" style="font-size:13px">总剩余约 --:--</span>' +
           '</div>' +
+          '<div id="recModalTask" class="hint" style="margin:6px 0 4px">本次任务文本：—</div>' +
           '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0">' +
             '<div id="recBoxEp" style="border:2px solid var(--primary,#2563eb);border-radius:10px;padding:12px;text-align:center;background:var(--bg-subtle,rgba(37,99,235,0.06))">' +
               '<div style="font-size:12.5px;color:var(--muted,#64748b);margin-bottom:4px">当前集录制剩余时间</div>' +
@@ -547,7 +682,7 @@
           '</div>' +
           '<div id="recModalWaybillBox" style="border:1.5px solid var(--border,#e2e8f0);border-radius:8px;padding:8px 12px;margin:8px 0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:var(--bg-subtle,rgba(148,163,184,0.06))">' +
             '<div style="min-width:0;flex:1">' +
-              '<div id="recModalWaybillText" style="font-weight:700;font-size:14px;word-break:break-all">📦 快递单号：正在扫描面单条码/二维码…</div>' +
+              '<div id="recModalWaybillText" style="font-weight:700;font-size:14px;word-break:break-all">快递单号：正在扫描面单条码/二维码…</div>' +
               '<div id="recModalWaybillMeta" class="muted" style="font-size:11.5px;margin-top:2px">将快递面单朝向摄像头即可自动识别</div>' +
             '</div>' +
             '<button type="button" class="btn subtle sm" id="recModalScanBtn">立即扫码</button>' +
@@ -625,8 +760,18 @@
     var boxReset = mask.querySelector("#recBoxReset");
     var bar = mask.querySelector("#recModalBar");
     var hint = mask.querySelector("#recModalHint");
+    var taskNode = mask.querySelector("#recModalTask");
+    if (taskNode) {
+      var taskText = recModal.episodeTasks[Math.max(0, recModal.curEp - 1)] ||
+        (A.el("dsSingleTask") && A.el("dsSingleTask").value) || "—";
+      taskNode.textContent = "本集任务文本：" + taskText;
+    }
 
-    var displayEp = recModal.curEp;
+    var phase = recModal.phase;
+    var between = phase === "returning" || phase === "hover_cooldown";
+    var displayEp = Math.min(recModal.numEpisodes, recModal.curEp + (between ? 1 : 0));
+    mask.querySelector('[data-rec-key="right"]').disabled = !["recording", "reset", "hover_cooldown"].includes(phase);
+    mask.querySelector('[data-rec-key="left"]').disabled = phase !== "recording";
     epInfo.textContent = "剧集 " + displayEp + " / " + recModal.numEpisodes +
       (recModal.repoId ? (" · " + recModal.repoId) : "");
 
@@ -648,6 +793,26 @@
       bar.style.width = "4%";
       totalInfo.textContent = "等待真机进入采集后开始计时…";
       hint.textContent = recModal.lastLog || "正在初始化主从臂与摄像头，真实开始采集后自动显示倒计时…";
+      return;
+    }
+
+    if (["hovering", "aligning", "hover_countdown", "returning", "hover_cooldown"].includes(phase)) {
+      var hasCountdown = phase === "hover_countdown" || phase === "hover_cooldown";
+      var waitLeft = Math.max(0, (recModal.phaseDuration || 0) - elapsedPhase);
+      badge.textContent = phase === "returning" ? "已保存 · 返回悬停位" :
+        phase === "hovering" ? "正在前往悬停位" : "准备开始第 " + displayEp + " 集";
+      badge.className = "badge warn";
+      epRemain.textContent = hasCountdown ? waitLeft.toFixed(1) + "s" : "等待开始";
+      epSub.textContent = hasCountdown ? "距离本集开始" : "本集尚未开始录制";
+      resetRemain.textContent = "—";
+      resetSub.textContent = hasCountdown ? "从臂保持悬停" : "准备悬停";
+      boxEp.style.borderColor = "#f59e0b";
+      boxEp.style.background = "rgba(245,158,11,0.08)";
+      boxReset.style.borderColor = "var(--border,#e2e8f0)";
+      boxReset.style.background = "transparent";
+      bar.style.width = "4%";
+      totalInfo.textContent = "等待开始第 " + displayEp + " 集";
+      hint.textContent = hasCountdown ? "请布置包裹并将主臂摆到对应姿态。" : "请保持从臂运动范围畅通。";
       return;
     }
 
@@ -716,7 +881,7 @@
       epSub.textContent = startupAborted ? "尚未开始任何剧集，未计为采集完成" : recModal.phase === "closing" ? "等待保存和设备收工完成" : "当前集正在写盘、统计与编码";
       resetRemain.textContent = startupAborted ? "未开始" : "00:00";
       resetSub.textContent = startupAborted ? "等待设备清理完成" : "正在保存或收尾";
-      hint.textContent = recModal.startupError || recModal.lastLog || "正在编码视频并安全收尾，完全结束后此窗口将自动关闭…";
+      hint.textContent = recModal.stopReason || recModal.startupError || recModal.lastLog || "正在编码视频并安全收尾，完全结束后此窗口将自动关闭…";
     }
 
     bar.style.width = pct.toFixed(1) + "%";
@@ -736,6 +901,9 @@
     readRecordParams();
     recModal.jobId = jobId;
     recModal.jobStartedAt = Number(job.started_at || 0);
+    recModal.stopReason = "";
+    recModal.hover = Boolean(recordHover);
+    recModal.phaseDuration = null;
     recModal.authoritative = false; recModal.sequence = -1; recModal.rawEp = null; recModal.rerecord = false;
     recModal.hasStarted = false; recModal.startupError = "";
     recModal.active = true;
@@ -767,13 +935,15 @@
     if (!job || job.kind !== "record" || !job.job_id) return;
     openRecordModal(job);
     var progress = job.recording;
-    if (!progress || !Number.isInteger(progress.sequence) || !["init", "recording", "reset", "preparing_next", "saving", "closing"].includes(progress.phase)) return;
+    if (!progress || !Number.isInteger(progress.sequence) || !["init", "recording", "reset", "preparing_next", "hovering", "aligning", "hover_countdown", "returning", "hover_cooldown", "saving", "closing"].includes(progress.phase)) return;
     if (progress.sequence < recModal.sequence) return;
     var samePhase = recModal.authoritative && progress.sequence === recModal.sequence;
     var elapsed = Math.max(0, Number(progress.elapsed_s) || 0);
     if (samePhase) elapsed = Math.max(elapsed, (performance.now() - recModal.phaseStartMs) / 1000);
     recModal.phaseStartMs = performance.now() - elapsed * 1000;
     recModal.phase = progress.phase;
+    recModal.hover = progress.hover === undefined ? recModal.hover : progress.hover;
+    recModal.phaseDuration = progress.duration_s;
     recModal.sequence = progress.sequence;
     recModal.authoritative = true;
     recModal.curEp = progress.episode;
@@ -783,6 +953,7 @@
     recModal.repoId = progress.repo_id;
     recModal.hasStarted = progress.has_started !== undefined ? progress.has_started : progress.raw_episode != null || progress.phase === "recording" || recModal.hasStarted;
     recModal.startupError = progress.startup_error || "";
+    recModal.stopReason = progress.stop_reason || "";
     updateRecordModalUI();
   }
 
@@ -794,7 +965,7 @@
     // lines and deduplicate them. The current backend supplies structured state.
     line = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trim();
     var mEp = line.match(/(?:^|\s)Recording episode\s+(\d+)\s*$/i);
-    if (mEp) {
+    if (mEp && !recModal.hover) {
       var rawEp = parseInt(mEp[1], 10);
       if (!isNaN(rawEp)) {
         if (recModal.rawEp !== null && (rawEp < recModal.rawEp || (rawEp === recModal.rawEp && !recModal.rerecord))) return;
@@ -808,7 +979,7 @@
       updateRecordModalUI();
       return;
     }
-    if (/(?:^|\s)Reset the environment\s*$/i.test(line) && recModal.phase === "recording") {
+    if (!recModal.hover && /(?:^|\s)Reset the environment\s*$/i.test(line) && recModal.phase === "recording") {
       recModal.phase = "reset";
       recModal.phaseStartMs = performance.now();
       updateRecordModalUI();
@@ -838,6 +1009,10 @@
   A.el("recordForm").addEventListener("submit", function (e) {
     e.preventDefault();
     A.action(async function () {
+      normalizeEpisodeTaskEditor(false, true);
+      if (String(A.el("episodeTasks").value || "").split(/\r?\n/).some(function (line) { return !line.trim(); })) {
+        throw new Error("逐回合任务描述不能有空行，请为每一集填写文本或点击“按剧集数补全文本”");
+      }
       await A.autosave.flush();
       A.ok("采集参数已保存", "#dsAlert");
     }, "#dsAlert");
@@ -845,6 +1020,10 @@
   A.click("btnRecord", function () {
     A.action(async function () {
       A.clearAlert("#dsAlert");
+      normalizeEpisodeTaskEditor(false, true);
+      if (String(A.el("episodeTasks").value || "").split(/\r?\n/).some(function (line) { return !line.trim(); })) {
+        throw new Error("逐回合任务描述不能有空行，请为每一集填写文本或点击“按剧集数补全文本”");
+      }
       await A.autosave.flush();
       var started = await A.api.post("/api/record/start", {});
       openRecordModal(started);
@@ -1026,7 +1205,7 @@
   A.click("btnReplay", function () {
     A.action(async function () {
       await A.api.post("/api/dataset/replay", {
-        repo_id: A.el("vizRepo").value, episode: Number(A.el("vizEp").value) || 0
+        repo_id: A.el("vizRepo").value, episode: Number(A.el("vizEp").value) || 0, half_speed: A.el("replaySpeed").value === "half", lead_frames: Number(A.el("replayLead").value) || 0
       });
       A.ok("回放任务已启动", "#dsAlert");
     }, "#dsAlert");
@@ -1043,6 +1222,7 @@
         syncRecordJob(ev);
       } else if (ev.running === false && ev.job_id === recModal.jobId) {
         if (recModal.active) closeRecordModal();
+        A.refreshStatus();
         clearTimeout(timer);
         timer = setTimeout(function () { loadDatasets(true); }, 800);
       }
@@ -1051,10 +1231,23 @@
   A.onStatus(function (status) {
     if (!status || (recModal.jobStartedAt && status.status_ts < recModal.jobStartedAt)) return;
     if (status.running && status.job && status.job.kind === "record") syncRecordJob(status.job);
-    else if (recModal.active) closeRecordModal();
+    else {
+      if (recModal.active) closeRecordModal();
+      var job = status.last_job;
+      if (job && job.job_id === recModal.jobId && job.job_id !== recModal.reportedJob) {
+        recModal.reportedJob = job.job_id;
+        var progress = job.recording || {};
+        if (progress.stop_reason) {
+          A.setAlert("#dsAlert", "本次已保存 " + progress.saved_episodes + " / " +
+            progress.total + " 集。提前结束原因：" + progress.stop_reason, "err");
+        }
+      }
+    }
   });
 
   window.addEventListener("pagehide", function () {
+    clearTimeout(hoverWsRetry);
+    if (hoverWs) { try { hoverWs.close(); } catch (e) {} hoverWs = null; }
     clearInterval(dsWaybillTimer);
     A.stopWaybillPreview(A.el("dsWaybillPreviewGrid"));
     closeRecordModal();
@@ -1068,10 +1261,17 @@
   A.autosave.form('recordForm','dataset');
   A.autosave.form('vizForm','viz');
   try {
-    await A.autosave.preferences(['dsWaybillCamSelect', 'chkDsAutoScanWaybill', 'chkDsIdleScanWaybill', 'logAuto'], 'dataset');
+    await A.autosave.preferences(['dsWaybillCamSelect', 'chkDsAutoScanWaybill', 'chkDsIdleScanWaybill', 'logAuto', 'replaySpeed', 'replayLead'], 'dataset');
   } catch (e) { /* ignore */ }
   await loadDatasets(true);
-  A.autosave.onConfig(function(){A.commandPreview('record','#workflowCommand');});
+  A.autosave.onConfig(function (config) {
+    if (config && Object.prototype.hasOwnProperty.call(config, "record_hover")) {
+      recordHover = config.record_hover;
+      renderHoverAlign(null);
+      pollHoverAlign();
+    }
+    A.commandPreview('record','#workflowCommand');
+  });
   A.commandPreview('record','#workflowCommand');
   scanDsWaybillOnce(false);
 })();

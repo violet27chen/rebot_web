@@ -55,6 +55,7 @@ from backend.async_action_buffer import (
     limit_action,
 )
 from backend.async_act_runtime import physical_limits
+from backend.wallx_vision_trace import CAMERA_NAMES, VisionTrace
 from backend.lingbot_eval_entry import (
     ACTION_NAMES,
     DIRECTIONS,
@@ -64,10 +65,14 @@ from backend.lingbot_eval_entry import (
 
 REAL_DIM = 14
 MODEL_DIM = 26
-HORIZON = 32
+EXECUTION_STEPS = 56
+GRIPPER_INDICES = [i for i, name in enumerate(ACTION_NAMES) if name.endswith("_gripper.pos")]
+ENSEMBLE_SAMPLES = 2
+HOVER_READY_POSE = np.asarray(
+    [3.2, 49.0, -72.8, 61.3, 1.9, 2.1, 0.0, -5.1, 42.2, -72.4, 56.2, 4.7, 1.3, 0.1],
+    dtype=np.float32,
+)
 RUNNING = True
-
-
 def action_signs(spec):
     """Build deployment signs from 1-based action dimensions."""
     signs = np.ones(REAL_DIM, dtype=np.float32)
@@ -122,9 +127,15 @@ def parse_args(argv=None):
     parser.add_argument("--control-hz", type=float, default=30.0)
     parser.add_argument("--camera-hz", type=float, default=10.0)
     parser.add_argument("--camera-max-age-s", type=float, default=1.0)
-    parser.add_argument("--max-step-deg", type=float, default=1.0)
-    parser.add_argument("--max-lead-deg", type=float, default=6.0)
-    parser.add_argument("--max-jump-deg", type=float, default=20.0)
+    parser.add_argument("--max-step-deg", type=float, default=3.0)
+    parser.add_argument("--max-lead-deg", type=float, default=26.0)
+    parser.add_argument("--max-jump-deg", type=float, default=30.0)
+    parser.add_argument("--execution-steps", type=int, default=EXECUTION_STEPS,
+                        help="每个动作块实际执行的步数；越小越频繁用新画面重规划")
+    parser.add_argument("--lead-arm-steps", type=int, default=0,
+                        help="肩/肘三个大关节的动作前移步数，补偿电机滞后（半速回放实测约 6）")
+    parser.add_argument("--lead-wrist-steps", type=int, default=0, help="腕部三个关节的动作前移步数")
+    parser.add_argument("--lead-gripper-steps", type=int, default=0, help="夹爪动作前移步数")
     parser.add_argument(
         "--invert-action-dims",
         default="",
@@ -132,10 +143,18 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--log-all-ticks",
-        action="store_true",
-        help="按控制频率记录所有关节的模型目标、实测值和最终命令",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="按控制频率记录所有关节的模型目标、实测值和最终命令（默认开启）",
     )
     parser.add_argument("--result-dir", type=Path, default=ROOT / "logs" / "wallx_real_eval")
+    parser.add_argument("--no-vision-trace", action="store_true", help="不保存每个动作块的输入画面与诊断日志")
+    parser.add_argument("--sync", action="store_true", help="同步块模式：当前块执行完后再用最新画面推理，避免旧画面倒带")
+    parser.add_argument(
+        "--pre-pose",
+        default="",
+        help="推理前平滑移动到的待机姿态：留空/none 不移动，hover 使用45集悬空中位，或14个逗号分隔角度",
+    )
     parser.add_argument("--execute", action="store_true", help="Compatibility gate for real motion")
     args = parser.parse_args(argv)
     if not 1 <= args.num_episodes <= 20:
@@ -148,8 +167,11 @@ def parse_args(argv=None):
         parser.error("--camera-hz 必须在 1–30")
     if not 0.1 <= args.camera_max_age_s <= 3:
         parser.error("--camera-max-age-s 必须在 0.1–3 秒")
-    if not 0.1 <= args.max_step_deg <= 3:
-        parser.error("--max-step-deg 必须在 0.1–3°")
+    for name in ("execution_steps", "lead_arm_steps", "lead_wrist_steps", "lead_gripper_steps"):
+        if not 0 <= getattr(args, name) <= 64 or (name == "execution_steps" and getattr(args, name) < 1):
+            parser.error(f"--{name.replace('_', '-')} 超出范围 0–64（执行步数至少 1）")
+    if not 0.1 <= args.max_step_deg <= 8:
+        parser.error("--max-step-deg 必须在 0.1–8°")
     if not 0.1 < args.max_lead_deg < args.max_jump_deg <= 30:
         parser.error("要求 0.1 < max-lead-deg < max-jump-deg <= 30")
     try:
@@ -168,16 +190,21 @@ class WallXPolicy:
         config = EvalConfig()
         config.model.checkpoint_path = str(checkpoint)
         config.model.norm_key = "seeed_all"
-        config.model.cam_names = ["face_view", "left_wrist_view", "right_wrist_view"]
+        config.model.cam_names = list(CAMERA_NAMES)
         config.model.architecture = "qwen2_5"
         config.model.action_mode = "flow"
         config = autofill_from_checkpoint(config)
         started = time.time()
         self.adapter = build_adapter(config)
+        self.action_horizon = self.adapter.chunk_horizon
+        if self.action_horizon < 1:
+            raise ValueError("检查点的动作预测步数必须为正数")
         self.prefix, self.postfix = self.adapter._get_flow_prompt(task)
         self.load_seconds = time.time() - started
         self.lock = threading.Lock()
         self.last_inference_s = 0.0
+        self.trace_vision = False
+        self.last_visual_input = None
         self.deploy_signs = (
             np.asarray(deploy_signs, dtype=np.float32)
             if deploy_signs is not None
@@ -194,7 +221,7 @@ class WallXPolicy:
         proprio[0, 0, :REAL_DIM] = state
         position_mask = np.zeros((1, 1, MODEL_DIM), dtype=np.float32)
         position_mask[0, 0, :REAL_DIM] = 1.0
-        dof_mask = np.ones((1, HORIZON, MODEL_DIM), dtype=np.float32)
+        dof_mask = np.ones((1, self.action_horizon, MODEL_DIM), dtype=np.float32)
         dof_mask[..., REAL_DIM:] = 0.0
         model_observation = {
             "proprioception": proprio,
@@ -208,6 +235,14 @@ class WallXPolicy:
             batch_inputs = self.adapter._construct_model_input(
                 [model_observation], [self.prefix], [self.postfix]
             )
+            if self.trace_vision:
+                grid = batch_inputs.get("image_grid_thw")
+                pixels = batch_inputs.get("pixel_values")
+                self.last_visual_input = {
+                    "camera_order": list(CAMERA_NAMES),
+                    "image_grid_thw": grid.detach().cpu().tolist() if grid is not None else None,
+                    "pixel_values_shape": list(pixels.shape) if pixels is not None else None,
+                }
             # Training pads the 14->26 proprioception tail with zeros, and the
             # agent_pos_mask marks those tail DOFs as 0. The vendored
             # normalizer, however, maps the zero raw tail through min/delta and
@@ -225,17 +260,28 @@ class WallXPolicy:
             torch.cuda.synchronize()
             started = time.perf_counter()
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                # The KV-cache path currently builds Flash-Attention row indices
-                # relative to the action suffix without the prefix-cache offset.
-                # That makes the generated action blind to the prompt/image
-                # prefix. Use the full-sequence path for deployment; it is
-                # already verified against training-forward errors.
-                output = self.adapter._model.generate_flow_action_no_cache(
-                    action_horizon=HORIZON,
-                    action_dim=MODEL_DIM,
-                    num_inference_timesteps=10,
-                    **batch_inputs,
-                )
+                # KV-cache path (prefix KV computed once, action tokens
+                # recomputed every denoising step) is now fixed:
+                # step_with_kvcache re-slices the cache back to the frozen
+                # prefix each step, so action KV no longer accumulates across
+                # timesteps. Verified bit-identical to the no-cache path
+                # (max_abs_diff = 0.0 over consecutive observations) and
+                # ~2.7x faster per sample.
+                # Ensemble: average multiple flow samples for the same
+                # observation to damp single-sample sampling jitter that makes
+                # the pan/push direction wobble in closed loop.
+                predict_chunks = []
+                for _ in range(ENSEMBLE_SAMPLES):
+                    sample = self.adapter._model.generate_flow_action(
+                        action_horizon=self.action_horizon,
+                        action_dim=MODEL_DIM,
+                        num_inference_timesteps=10,
+                        **batch_inputs,
+                    )
+                    predict_chunks.append(sample["predict_action"])
+                output = {
+                    "predict_action": torch.stack(predict_chunks, dim=0).mean(dim=0)
+                }
             torch.cuda.synchronize()
             self.last_inference_s = time.perf_counter() - started
         actions = output["predict_action"]
@@ -271,6 +317,7 @@ class InferenceWorker:
                     **request,
                     "actions": actions,
                     "inference_s": self.policy.last_inference_s,
+                    "visual_model_input": self.policy.last_visual_input,
                 }
                 while not self.stop_event.is_set():
                     try:
@@ -286,7 +333,7 @@ class InferenceWorker:
                     except queue.Full:
                         time.sleep(0.005)
 
-    def submit(self, observation, generation, tick):
+    def submit(self, observation, generation, tick, episode):
         if self.requests.full():
             return None
         self.request_id += 1
@@ -294,6 +341,7 @@ class InferenceWorker:
             "observation": observation,
             "generation": generation,
             "request_id": self.request_id,
+            "episode": episode,
             "start_tick": tick,
             "observed_at": time.monotonic(),
         }
@@ -321,7 +369,7 @@ class CameraPump:
         "right_wrist_view": "right",
     }
 
-    def __init__(self, sources, period, max_age):
+    def __init__(self, sources, period, max_age, preview_dir=None):
         self.sources = sources
         self.period = period
         self.max_age = max_age
@@ -331,6 +379,7 @@ class CameraPump:
         self.lock = threading.Lock()
         self.error = None
         self.stop_event = threading.Event()
+        self.preview_dir = preview_dir
 
     def open(self):
         for name, raw_source in self.sources.items():
@@ -351,21 +400,34 @@ class CameraPump:
         self.thread.start()
 
     def _run(self):
-        while not self.stop_event.is_set() and RUNNING:
+        captures = tuple(self.captures.items())
+        while not self.stop_event.is_set():
             started = time.monotonic()
-            for name, capture in self.captures.items():
+            for name, capture in captures:
+                if self.stop_event.is_set():
+                    return
                 ok, frame = capture.read()
                 if not ok or frame is None:
                     with self.lock:
                         self.error = f"相机 {name} 读取失败"
                     continue
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 if frame.shape[:2] != (360, 640):
                     frame = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
                 with self.lock:
-                    self.frames[name] = np.ascontiguousarray(frame)
+                    self.frames[name] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     self.stamps[name] = time.monotonic()
                     self.error = None
+                if self.preview_dir is not None:
+                    try:
+                        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                        if ok:
+                            path = self.preview_dir / f"{name}.jpg"
+                            staging = path.with_suffix(".tmp")
+                            staging.write_bytes(jpeg.tobytes())
+                            staging.replace(path)
+                    except (OSError, cv2.error) as exc:
+                        print(f"[Wall-X] 网页相机预览写入失败：{exc}", flush=True)
+                        self.preview_dir = None
             time.sleep(max(0.0, self.period - (time.monotonic() - started)))
 
     def snapshot(self):
@@ -380,14 +442,131 @@ class CameraPump:
 
     def close(self):
         self.stop_event.set()
+        if hasattr(self, "thread"):
+            self.thread.join(timeout=0.5)
         for capture in self.captures.values():
             capture.release()
         self.captures.clear()
 
 
+def parse_pre_pose(spec):
+    text = str(spec or "").strip()
+    if not text or text.lower() == "none":
+        return None
+    if text.lower() == "hover":
+        return HOVER_READY_POSE.copy()
+    parts = [float(p.strip()) for p in text.split(",") if p.strip()]
+    if len(parts) != REAL_DIM or not np.isfinite(parts).all():
+        raise ValueError(f"--pre-pose 需要 hover 或 {REAL_DIM} 个有限数字")
+    return np.asarray(parts, dtype=np.float32)
+
+
+def move_to_pre_pose(robot, goal_pose, target_low, target_high, motor_limits):
+    """Smoothly move both arms to the starting ready pose before VLA takes control."""
+    goal = np.clip(np.asarray(goal_pose, dtype=np.float64), target_low, target_high)
+    state_raw = np.asarray(
+        [float(robot.get_observation().get(name, 0.0)) for name in ACTION_NAMES],
+        dtype=np.float64,
+    )
+    start = state_raw / DIRECTIONS
+    max_delta = float(np.max(np.abs(goal - start)))
+    if max_delta < 1.0:
+        print("[Wall-X] 机械臂已在待机位附近，跳过预定位。", flush=True)
+        return
+    hz = 30.0
+    duration_s = max(2.5, min(5.0, max_delta / 28.0))
+    steps = max(1, int(round(duration_s * hz)))
+    print(f"[Wall-X] 推理前平滑移动到悬空待机位（最大位移 {max_delta:.1f}°，约 {duration_s:.1f}s）…", flush=True)
+    previous = start.copy()
+    dt = 1.0 / hz
+    for i in range(1, steps + 1):
+        if not RUNNING:
+            return
+        t0 = time.monotonic()
+        alpha = 0.5 * (1.0 - math.cos(math.pi * i / steps))
+        interp = start + (goal - start) * alpha
+        cur_raw = np.asarray(
+            [float(robot.get_observation().get(name, 0.0)) for name in ACTION_NAMES],
+            dtype=np.float64,
+        )
+        measured = cur_raw / DIRECTIONS
+        command = limit_action(
+            interp, measured, previous, DIRECTIONS,
+            max_step=4.0, max_jump=30.0,
+            joint_names=ACTION_NAMES, motor_limits=motor_limits, max_lead=26.0,
+        )
+        robot.send_action({name: float(command[j]) for j, name in enumerate(ACTION_NAMES)})
+        previous = command
+        rem = dt - (time.monotonic() - t0)
+        if rem > 0:
+            time.sleep(rem)
+    # Closed-loop settle until arms actually reach goal_pose (within 3 deg) before VLA takes over
+    settle_deadline = time.monotonic() + 3.0
+    final_err = 999.0
+    while RUNNING and time.monotonic() < settle_deadline:
+        t0 = time.monotonic()
+        cur_raw = np.asarray(
+            [float(robot.get_observation().get(name, 0.0)) for name in ACTION_NAMES],
+            dtype=np.float64,
+        )
+        measured = cur_raw / DIRECTIONS
+        final_err = float(np.max(np.abs(goal - measured)))
+        command = limit_action(
+            goal, measured, previous, DIRECTIONS,
+            max_step=4.0, max_jump=30.0,
+            joint_names=ACTION_NAMES, motor_limits=motor_limits, max_lead=26.0,
+        )
+        robot.send_action({name: float(command[j]) for j, name in enumerate(ACTION_NAMES)})
+        previous = command
+        if final_err <= 3.0:
+            break
+        rem = dt - (time.monotonic() - t0)
+        if rem > 0:
+            time.sleep(rem)
+    for _ in range(10):
+        if not RUNNING:
+            return
+        robot.send_action({name: float(previous[j]) for j, name in enumerate(ACTION_NAMES)})
+        time.sleep(dt)
+    print(f"[Wall-X] 已到位并稳定（最大残差 {final_err:.1f}°），交由模型接管。", flush=True)
+
+
+def joint_leads(args):
+    """每个关节的动作前移步数：每臂 [pan, lift, elbow, wrist_flex, wrist_yaw, wrist_roll, gripper]。"""
+    per_arm = [args.lead_arm_steps] * 3 + [args.lead_wrist_steps] * 3 + [args.lead_gripper_steps]
+    return np.asarray(per_arm * 2, dtype=np.int64)
+
+
+def apply_joint_lead(actions, leads):
+    """第 i 步取原动作块第 i+lead 步（按关节），末尾重复最后一步。"""
+    values = np.asarray(actions)
+    if not leads.any():
+        return values
+    steps = values.shape[0]
+    index = np.minimum(np.arange(steps)[:, None] + leads[None, :], steps - 1)
+    return np.take_along_axis(values, index, axis=0)
+
+
 def prefetch_lead(chunk_size, inference_s, hz):
     observed = math.ceil(max(0.0, inference_s) * hz) + 2
     return min(chunk_size, max(2, observed))
+
+
+def wallx_soft_bounds(motor_limits):
+    """Keep the arm envelope and use the configured motor travel for grippers."""
+    if motor_limits is None:
+        raise RuntimeError("无法读取机械臂物理限位，Wall-X 未开始执行策略")
+    bounds = np.asarray(motor_limits, dtype=np.float64)
+    if (
+        bounds.shape != (REAL_DIM, 2)
+        or not np.isfinite(bounds).all()
+        or np.any(bounds[:, 0] >= bounds[:, 1])
+    ):
+        raise RuntimeError("机械臂物理限位无效，Wall-X 未开始执行策略")
+    low, high = SAFE_LOW.copy(), SAFE_HIGH.copy()
+    gripper_limits = np.sort(bounds[GRIPPER_INDICES] / DIRECTIONS[GRIPPER_INDICES, None], axis=1)
+    low[GRIPPER_INDICES], high[GRIPPER_INDICES] = gripper_limits.T
+    return low, high
 
 
 def synthetic_observation():
@@ -399,22 +578,7 @@ def synthetic_observation():
     }
 
 
-def main(argv=None):
-    global RUNNING
-    args = parse_args(argv)
-    checkpoint = args.checkpoint.expanduser().resolve()
-    if not (checkpoint / "model.safetensors").is_file():
-        raise FileNotFoundError(checkpoint / "model.safetensors")
-    result_dir = args.result_dir.expanduser().resolve()
-    result_dir.mkdir(parents=True, exist_ok=True)
-    run_id = time.strftime("%Y%m%d_%H%M%S")
-    log_name = (
-        f"wallx_real_eval_all_joints_{run_id}.jsonl"
-        if args.log_all_ticks
-        else f"wallx_real_eval_{run_id}.jsonl"
-    )
-    log_path = result_dir / log_name
-
+def warm_policy(checkpoint, args):
     print(f"[Wall-X] 模型: {checkpoint}", flush=True)
     print(f"[Wall-X] 任务: {args.task!r}", flush=True)
     policy = WallXPolicy(checkpoint, args.task, args.action_signs)
@@ -426,10 +590,29 @@ def main(argv=None):
         f"反转动作维度 {args.inverted_action_dims}",
         flush=True,
     )
+    return policy
+
+
+def main(argv=None):
+    global RUNNING
+    args = parse_args(argv)
+    checkpoint = args.checkpoint.expanduser().resolve()
+    if not (checkpoint / "model.safetensors").is_file():
+        raise FileNotFoundError(checkpoint / "model.safetensors")
     if not args.execute:
+        warm_policy(checkpoint, args)
         print("[Wall-X] 安全模式：未打开相机/串口，未发送任何硬件命令。", flush=True)
         return 0
 
+    result_dir = args.result_dir.expanduser().resolve()
+    result_dir.mkdir(parents=True, exist_ok=True)
+    run_id = time.strftime("%Y%m%d_%H%M%S")
+    log_name = (
+        f"wallx_real_eval_all_joints_{run_id}.jsonl"
+        if args.log_all_ticks
+        else f"wallx_real_eval_{run_id}.jsonl"
+    )
+    log_path = result_dir / log_name
     sources = {
         "face_view": args.front_camera,
         "left_wrist_view": args.left_camera,
@@ -440,11 +623,25 @@ def main(argv=None):
         f"[Wall-X] 从臂: left={args.left_port}, right={args.right_port}",
         flush=True,
     )
-    cameras = CameraPump(sources, 1.0 / args.camera_hz, args.camera_max_age_s)
+    preview = os.environ.get("REBOT_WALLX_PREVIEW_DIR")
+    cameras = CameraPump(sources, 1.0 / args.camera_hz, args.camera_max_age_s,
+                         preview_dir=Path(preview) if preview else None)
     robot = None
     worker = None
+    vision_trace = None
     try:
         cameras.open()
+        policy = warm_policy(checkpoint, args)
+        if not RUNNING:
+            return 130
+        if not args.no_vision_trace:
+            try:
+                vision_trace = VisionTrace(result_dir / f"{log_path.stem}_vision")
+            except OSError as error:
+                print(f"[Wall-X] 无法开启视觉诊断日志：{error}", flush=True)
+            else:
+                policy.trace_vision = True
+                print(f"[Wall-X] 视觉诊断日志：{vision_trace.path}", flush=True)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             frames, error = cameras.snapshot()
@@ -478,7 +675,17 @@ def main(argv=None):
 
         worker = InferenceWorker(policy)
         motor_limits = physical_limits(robot, ACTION_NAMES)
-        buffer = FullActionChunkBuffer(REAL_DIM, args.control_hz, args.camera_max_age_s)
+        target_low, target_high = wallx_soft_bounds(motor_limits)
+        gripper_bounds = np.column_stack((target_low[GRIPPER_INDICES], target_high[GRIPPER_INDICES]))
+        print(f"[Wall-X] 夹爪物理动作范围（左、右）：{gripper_bounds.tolist()}°", flush=True)
+        buffer_max_age = max(args.camera_max_age_s, 3.0) if args.sync else args.camera_max_age_s
+        buffer = FullActionChunkBuffer(REAL_DIM, args.control_hz, buffer_max_age)
+        execution_steps = min(args.execution_steps, policy.action_horizon)
+        leads = joint_leads(args)
+        mode_desc = "同步块（执行完后再观察推理）" if args.sync else "异步预取"
+        print(f"[Wall-X] 模式：{mode_desc}；每块预测 {policy.action_horizon} 步，执行前 {execution_steps} 步。", flush=True)
+        if leads.any():
+            print(f"[Wall-X] 关节动作前移步数（左右臂各 7 维）：{leads[:7].tolist()}", flush=True)
         step_dt = 1.0 / args.control_hz
         with log_path.open("w", encoding="utf-8") as log_file:
             log_file.write(
@@ -488,8 +695,15 @@ def main(argv=None):
                         "checkpoint": str(checkpoint),
                         "task": args.task,
                         "action_names": ACTION_NAMES,
+                        "camera_sources": sources,
+                        "vision_trace": str(vision_trace.path.relative_to(result_dir)) if vision_trace else None,
                         "directions": DIRECTIONS.tolist(),
                         "control_hz": args.control_hz,
+                        "prediction_horizon": policy.action_horizon,
+                        "execution_steps": execution_steps,
+                        "sync": bool(args.sync),
+                        "lead_steps": leads.tolist(),
+                        "gripper_action_limits_deg": gripper_bounds.tolist(),
                         "camera_hz": args.camera_hz,
                         "max_step_deg": args.max_step_deg,
                         "max_lead_deg": args.max_lead_deg,
@@ -512,6 +726,12 @@ def main(argv=None):
                 last_status = 0.0
                 watchdog = FeedbackProgressWatchdog(lead_deg=args.max_lead_deg)
                 print(f"\n>>> Wall-X 第 {episode}/{args.num_episodes} 轮 <<<", flush=True)
+                pre_pose = parse_pre_pose(args.pre_pose)
+                if pre_pose is not None:
+                    move_to_pre_pose(robot, pre_pose, target_low, target_high, motor_limits)
+                    if not RUNNING:
+                        break
+                    episode_start = time.monotonic()
                 while RUNNING and time.monotonic() - episode_start < args.episode_time_s:
                     cycle_start = time.monotonic()
                     tick += 1
@@ -530,25 +750,37 @@ def main(argv=None):
                         pending = False
                         if result.get("error"):
                             raise RuntimeError(result["error"])
-                        buffer.put(result, time.monotonic(), tick)
+                        received_at = time.monotonic()
+                        shifted = apply_joint_lead(result["actions"], leads)
+                        execution_result = {**result, "actions": shifted[:execution_steps]}
+                        accepted = (
+                            buffer.put_synchronous(execution_result, received_at, tick)
+                            if args.sync
+                            else buffer.put(execution_result, received_at, tick)
+                        )
+                        if vision_trace and not vision_trace.submit(
+                            result, episode, tick, received_at - result["observed_at"], accepted,
+                        ):
+                            print(f"[Wall-X 视觉] 日志队列已满，跳过请求 {result['request_id']}", flush=True)
 
-                    if not pending and buffer.needs_prediction(
-                        tick, prefetch_lead(HORIZON, policy.last_inference_s, args.control_hz)
-                    ):
+                    need_lead = 0 if args.sync else prefetch_lead(execution_steps, policy.last_inference_s, args.control_hz)
+                    if not pending and buffer.needs_prediction(tick, need_lead):
                         frames, camera_error = cameras.snapshot()
                         if frames is None:
                             if time.monotonic() - last_status >= 2:
                                 print(f"[Wall-X] 暂停推理并悬停：{camera_error}", flush=True)
                         else:
                             observation = {"state": state_raw, **frames}
-                            request = worker.submit(observation, buffer.generation, tick)
+                            request = worker.submit(observation, buffer.generation, tick, episode)
                             pending = request is not None
 
                     predicted = buffer.take(tick)
+                    active = buffer.active if predicted is not None else None
+                    request_id = active["request_id"] if active else None
+                    action_index = tick - active["start_tick"] if active else None
+                    requested_target = predicted if predicted is not None else previous
                     target = np.clip(
-                        predicted.copy() if predicted is not None else previous.copy(),
-                        SAFE_LOW,
-                        SAFE_HIGH,
+                        requested_target, target_low, target_high,
                     )
                     diagnostics = {}
                     command = limit_action(
@@ -575,12 +807,15 @@ def main(argv=None):
                             "elapsed_s": now - episode_start,
                             "tick": tick,
                             "action_source": "policy" if predicted is not None else "hold",
+                            "request_id": request_id,
+                            "action_index": action_index,
                             "inference_s": policy.last_inference_s,
                             "buffer_remaining": buffer.remaining(tick + 1),
                             "following_error_deg": diagnostics.get("following_error_deg", 0.0),
                             "lead_limited": diagnostics.get("lead_limited", False),
                             "joints": {
                                 name: {
+                                    "requested_target_deg": float(requested_target[i]),
                                     "model_target_deg": float(target[i]),
                                     "measured_deg": float(measured[i]),
                                     "command_deg": float(command[i]),
@@ -598,6 +833,8 @@ def main(argv=None):
                             "elapsed_s": now - episode_start,
                             "tick": tick,
                             "action_source": "policy" if predicted is not None else "hold",
+                            "request_id": request_id,
+                            "action_index": action_index,
                             "inference_s": policy.last_inference_s,
                             "buffer_remaining": buffer.remaining(tick + 1),
                             "following_error_deg": diagnostics.get("following_error_deg", 0.0),
@@ -627,7 +864,6 @@ def main(argv=None):
         RUNNING = False
         if worker is not None:
             worker.stop()
-        cameras.close()
         if robot is not None and robot.is_connected:
             try:
                 observation = robot.get_observation()
@@ -645,6 +881,9 @@ def main(argv=None):
                 robot.disconnect()
             except Exception as error:
                 print(f"[Wall-X] 断开机械臂失败：{error}", flush=True)
+        cameras.close()
+        if vision_trace:
+            vision_trace.close()
         print(f"[Wall-X] 评估日志：{log_path}", flush=True)
     return 0
 

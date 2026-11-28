@@ -1,5 +1,14 @@
 {
   "execution_mode": "complete",
+  "instructions": {
+    "unstack": "把堆叠的快递分开，使包裹平放在工作区。",
+    "push": "把工作区外的快递包裹推到双臂工作区内。",
+    "flip_box": "用双臂翻转快递盒，使快递面单朝上。",
+    "flip_bag": "固定并翻转快递袋，使快递面单朝上。",
+    "flatten": "摊平快递袋上朝上的面单，便于读取单号。",
+    "route_box": "把面单朝上且已识别单号的快递盒推到右侧出料区。",
+    "route_bag": "把面单朝上且已识别单号的快递袋推到前方出料区。"
+  },
   "inference": {
     "n_action_steps": 0,
     "flow_matching_steps": 0

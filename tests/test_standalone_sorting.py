@@ -9,6 +9,7 @@ import tempfile
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock
 
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=ROOT/'sorting_operator/run_sorting.py'
@@ -57,6 +58,83 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(sorting.guarded_torque(2,0,0,5,120,8,3),3)
         self.assertEqual(sorting.guarded_torque(-2,0,0,-5,120,8,3),-3)
         with self.assertRaises(ValueError):sorting.guarded_torque(float('nan'),0,0,0,1,1,3)
+
+    def test_instruction_dispatch_follows_stable_changes_for_same_parcel(self):
+        self.cfg['execution_mode'] = 'instructions'
+        workflow = sorting.Workflow(self.cfg)
+        sequence = 0
+
+        def observe(parcel, frames=3):
+            nonlocal sequence
+            result = None
+            for _ in range(frames):
+                sequence += 1
+                result = workflow.update({'sequence': sequence, 'parcels': [parcel]}, sequence / 10)
+            return result
+
+        self.assertEqual(observe({**self.box, 'stacked': True}), 'unstack')
+        # Alternating between transitions must not count as confirmation.
+        for parcel in [self.box, {**self.box, 'waybill': '1234567890'}] * 3:
+            self.assertIsNone(observe(parcel, frames=1))
+        self.assertEqual(observe(self.box), 'hold')
+        self.assertEqual(observe(self.box), 'flip_box')
+        readable = {**self.box, 'waybill': '1234567890'}
+        self.assertEqual(observe(readable), 'hold')
+        self.assertEqual(observe(readable), 'route_box')
+        for _ in range(3):
+            sequence += 1
+            result = workflow.update({'sequence': sequence, 'parcels': []}, sequence / 10)
+        self.assertEqual(result, 'hold')
+        self.assertEqual(workflow.completed, 0)
+
+    def test_runtime_reuses_one_policy_and_discards_previous_instruction_generation(self):
+        from rebot_sort_support.async_action_buffer import ActionBuffer
+        from rebot_sort_support.async_act_runtime import AsyncACTPolicy
+        import numpy as np
+
+        runtime = object.__new__(sorting.Runtime)
+        cfg = self.cfg
+        cfg['execution_mode'] = 'instructions'
+        cfg['skill_entries'] = {key: {'min_motor_deg': [-1.] * 14, 'max_motor_deg': [1.] * 14}
+                                for key in ('unstack', 'flip_box')}
+        runtime.cfg, runtime.active, runtime.status = cfg, None, {}
+        runtime.control, runtime.robot, runtime.feedback = None, object(), [0.] * 14
+        policy = object.__new__(AsyncACTPolicy)
+        policy.names, policy.max_age = sorting.ACTION_NAMES, 1.5
+        policy.feedback_watchdog, policy.projection_watchdog = Mock(), Mock()
+        runtime.models = {'complete': policy}
+        runtime.switch('unstack')
+        previous = dict(generation=policy.buffer.generation, request_id=1, observed_at=10.,
+                        start_tick=0, actions=np.zeros((4,14), dtype=np.float32))
+        self.assertTrue(policy.buffer.put(previous, 10., 0))
+        first_prompt = runtime.status['instruction']
+        runtime.switch('flip_box')
+        self.assertIs(runtime.active_policy(), policy)
+        self.assertNotEqual(runtime.status['instruction'], first_prompt)
+        self.assertIsInstance(policy.buffer, ActionBuffer)
+        self.assertEqual(policy.buffer.remaining(0), 0)
+        self.assertFalse(policy.buffer.put(previous, 10., 0))
+        self.assertIsNone(policy.buffer.take(0))
+
+    def test_native_payload_uses_current_instruction_and_configured_camera_keys(self):
+        from rebot_sort_support.native_lingbot import observation_payload
+        obs = {'observation.state': [0.] * 14, 'rgb_top': object(), 'rgb_left': object()}
+        mapping = {'rgb_top': 'camera_top', 'rgb_left': 'camera_wrist_left'}
+        first = observation_payload(obs, '分开堆叠', mapping)
+        second = observation_payload(obs, '盒子翻面', mapping)
+        self.assertEqual((first['task'], second['task']), ('分开堆叠', '盒子翻面'))
+        self.assertIs(second['camera_top'], obs['rgb_top'])
+        self.assertIs(second['observation.state'], obs['observation.state'])
+
+    def test_native_lingbot_uses_complete_chunk_prefetch(self):
+        from rebot_sort_support.async_action_buffer import FullActionChunkBuffer
+        from rebot_sort_support.async_act_runtime import AsyncACTPolicy
+        policy = object.__new__(AsyncACTPolicy)
+        policy.names, policy.policy_type = ['joint.pos'], 'lingbot_native'
+        policy.fps, policy.max_age = 30, 1.5
+        policy.feedback_watchdog, policy.projection_watchdog = Mock(), Mock()
+        policy.reset()
+        self.assertIsInstance(policy.buffer, FullActionChunkBuffer)
 
 
 class DistributionTests(unittest.TestCase):

@@ -1,6 +1,8 @@
 # 模型训练师交付目录
 
-WALL-OSS-0.5 当前采用官方 Wall-X 原生链路，远程八卡训练、模型导出和推理设备验证见 [wall_oss_05/NATIVE_WALLX.md](wall_oss_05/NATIVE_WALLX.md)。它使用独立环境与依赖；下文 `train.py` 继续用于 ACT，两个模型的检查点不能互换。
+当前新增的是 **LingBot-VLA 2.0 远端微调**，使用官方LeRobot实现，独立训练环境、8卡FSDP2及LoRA/常规微调见 [lingbot_vla_v2/README.md](lingbot_vla_v2/README.md)。整个关联文件夹一起交给训练师。Web“模型训练”页面可生成配置并下载完整文件夹，本机不启动LingBot训练。
+
+此前尚未完成的WALL-X相关工作已停止推进，原文件保留供参考；下文 `train.py` 继续用于ACT，各模型的检查点不能互换。
 
 `train.py` 是训练主入口；`export_handoff.py` 是关联的技能入口数据导出工具。不依赖 rebot_web、不连接机械臂。复制整个文件夹即可交接代码；Python 环境仍需本目录 requirements.txt 中的 LeRobot / ACT 依赖。
 

@@ -108,6 +108,10 @@ class ActionBuffer:
         self.last_request = result['request_id']
         return accepted > 0
 
+    def put_synchronous(self, result, now, tick):
+        """Start a completed synchronous chunk at its response tick."""
+        return self.put({**result, 'start_tick': tick}, now, tick)
+
     def take(self, tick):
         """
         取出并移除指定 tick 的动作向量，自动清理更早的历史缓存。
@@ -132,6 +136,162 @@ class ActionBuffer:
         while tick + count in self.actions:
             count += 1
         return count
+
+    def needs_prediction(self, tick, lead):
+        """Return whether another chunk should be submitted for this buffer."""
+        return self.remaining(tick) <= max(0, int(lead))
+
+
+class FullActionChunkBuffer:
+    """Prefetch complete action chunks without truncating their learned prefix.
+
+    The generic ActionBuffer executes the newest chunk by absolute tick.  A VLA
+    chunk may take longer than 1 control interval to infer, so most of its early
+    actions are already "in the past" when it arrives.  Preserving the old chunk
+    then accepts only the new chunk's suffix.  That is safe for short inferences
+    but removes approach/contact actions for large VLA models.
+
+    This buffer keeps one active chunk and at most one prefetched chunk.  The
+    prefetched chunk is activated from action zero at the next chunk boundary.
+    Every inference result therefore executes coherently and no learned prefix is
+    silently discarded.
+    """
+
+    def __init__(self, dimension, fps, max_age=1.5, align_obs_tick=False, blend_steps=0):
+        self.dimension = int(dimension)
+        self.fps = float(fps)
+        self.max_age = float(max_age)
+        self.align_obs_tick = bool(align_obs_tick)
+        self.blend_steps = max(0, int(blend_steps))
+        self.reset()
+
+    def reset(self):
+        self.generation = getattr(self, "generation", 0) + 1
+        self.active = None
+        self.prefetched = None
+        self.last_action = None
+        self.last_request = -1
+        self.stale_chunks = 0
+        self.activated_chunks = 0
+        self.last_accepted_steps = 0
+
+    @staticmethod
+    def _position(item, tick):
+        return tick - item["start_tick"]
+
+    def _remaining(self, tick):
+        if self.active is None:
+            return 0
+        offset = self._position(self.active, tick)
+        if offset < 0:
+            return len(self.active["actions"]) - offset
+        return max(0, len(self.active["actions"]) - offset)
+
+    def _activate(self, item, tick):
+        actions = item["actions"]
+        obs_tick = int(item.get("obs_tick", tick))
+        # 异步预取时间对齐修复：当开启 align_obs_tick 时，跳过观测时刻(obs_tick)到当前激活时刻(tick)
+        # 之间已过期的旧动作前缀，避免切块时从 actions[0] 回放把机械臂往回倒带拽回。
+        if self.align_obs_tick:
+            skip = max(0, int(tick) - obs_tick)
+            if skip > 0 and len(actions) > 6:
+                skip = min(skip, len(actions) - 6)
+                actions = actions[skip:].copy()
+            else:
+                actions = actions.copy()
+        else:
+            actions = actions.copy()
+        if self.last_action is not None and self.blend_steps > 0 and len(actions) > 0:
+            n_blend = min(self.blend_steps, len(actions))
+            for k in range(n_blend):
+                alpha = (k + 1) / float(n_blend + 1)
+                actions[k] = self.last_action * (1.0 - alpha) + actions[k] * alpha
+        self.active = {
+            "generation": item["generation"],
+            "request_id": item["request_id"],
+            "observed_at": item["observed_at"],
+            "obs_tick": obs_tick,
+            "start_tick": int(tick),
+            "actions": actions,
+        }
+        self.prefetched = None
+        self.activated_chunks += 1
+        self.last_accepted_steps = len(actions)
+
+    def _validated(self, result, now, tick):
+        if result["generation"] != self.generation or result["request_id"] <= self.last_request:
+            return None
+        age = now - result["observed_at"]
+        if age < 0 or age > self.max_age:
+            self.stale_chunks += 1
+            return None
+        values = np.asarray(result["actions"], dtype=np.float32)
+        if (values.ndim != 2 or values.shape[0] < 1 or
+                values.shape[1] != self.dimension or not np.isfinite(values).all()):
+            raise AsyncActionError("异步策略返回的动作维度或数值无效")
+        return {
+            "generation": result["generation"],
+            "request_id": result["request_id"],
+            "observed_at": result["observed_at"],
+            "obs_tick": int(result.get("start_tick", tick)),
+            "start_tick": int(tick),
+            "actions": values,
+        }
+
+    def put(self, result, now, tick):
+        """Store a fresh chunk for the next boundary, or start it immediately."""
+        item = self._validated(result, now, tick)
+        if item is None:
+            return False
+        self.last_request = item["request_id"]
+        self.last_accepted_steps = len(item["actions"])
+        if self.active is None or self._remaining(tick) == 0:
+            self._activate(item, tick)
+        else:
+            # A control loop submits only one request at a time.  Keeping the
+            # newest result here makes recovery explicit if a caller submits
+            # through another path.
+            self.prefetched = item
+        return True
+
+    def put_synchronous(self, result, now, tick):
+        """Activate a completed chunk from action zero at the response tick."""
+        item = self._validated({**result, "start_tick": tick}, now, tick)
+        if item is None:
+            return False
+        self.last_request = item["request_id"]
+        self.last_accepted_steps = len(item["actions"])
+        self._activate(item, tick)
+        return True
+
+    def take(self, tick):
+        """Return the active action; switch to a complete prefetched chunk at expiry."""
+        if self.active is not None:
+            offset = self._position(self.active, tick)
+            actions = self.active["actions"]
+            if 0 <= offset < len(actions):
+                act = actions[offset].copy()
+                self.last_action = act
+                return act
+            if offset < len(actions):
+                return None
+            self.active = None
+        if self.prefetched is not None:
+            self._activate(self.prefetched, tick)
+            act = self.active["actions"][0].copy()
+            self.last_action = act
+            return act
+        return None
+
+    def remaining(self, tick):
+        """Number of active actions including the current tick."""
+        return self._remaining(tick)
+
+    def needs_prediction(self, tick, lead):
+        """Whether the queue can accept one full-chunk prefetch."""
+        if self.prefetched is not None:
+            return False
+        return self._remaining(tick) <= max(0, int(lead))
 
 
 def limit_action(target, measured, previous, directions, max_step=2.0, max_jump=30.0, *, joint_names=None, motor_limits=None, max_lead=None, diagnostics=None):

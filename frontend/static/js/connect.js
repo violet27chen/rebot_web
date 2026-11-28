@@ -119,11 +119,10 @@
   A.el('deviceSettings').addEventListener('change',renderPorts);
   A.click('btnScanPorts',function(){A.action(function(){return loadPorts(false);},'#connAlert');});
   A.click('btnConnect',function(){A.action(async function(){
-    await binding.flush();var dual=value('robotMode')==='dual',payload={};
-    if(dual){payload.dual=true;ids.slice(2).forEach(function(id){payload[id]=value(id);});}
-    else {payload.leader_port=value('leaderPort');payload.follower_port=value('followerPort');}
-    var keys=dual?ids.slice(2):['leader_port','follower_port'], selected=keys.map(function(k){return payload[k];});
-    if(selected.some(function(v){return !v;})||new Set(selected).size!==selected.length)throw new Error('请为每条主臂和从臂选择不同的串口');
+    await binding.flush();
+    var saved=await A.api.get('/api/config');
+    var dual=!!(saved.dual_arm&&saved.dual_arm.enabled);
+    var payload=dual?{dual:true}:{leader_port:saved.leader.port,follower_port:saved.follower.port};
     await A.api.post('/api/connect',payload);await A.refreshStatus();A.ok(dual?'左右四路串口已连接':'主从臂已连接','#connAlert');
   },'#connAlert');});
   A.click('btnDisconnect',function(){A.action(async function(){await A.api.post('/api/disconnect',{});await A.refreshStatus();A.ok('设备已断开','#connAlert');},'#connAlert');});

@@ -370,9 +370,8 @@ class AsyncACTPolicy:
             # 步骤 2：接收推理响应并按需触发提前下发
             if not self.failed:
                 self._receive(now, tick)
-                available = self.buffer.remaining(tick)
                 lead = max(math.ceil(self.chunk_size * self.ratio), math.ceil(self.last_inference_s * self.fps) + 2)
-                if available <= min(self.chunk_size, lead):
+                if self.buffer.needs_prediction(tick, min(self.chunk_size, lead)):
                     self._submit(observation, now, tick, task, robot_type)
 
                 # 步骤 3：从缓冲区取出当前 tick 的规划动作
@@ -427,6 +426,25 @@ class AsyncACTPolicy:
                 f'[异步 {self.policy_label}] {state} · 预测延迟 {self.last_inference_s * 1000:.0f} ms · '
                 f'缓冲 {self.buffer.remaining(tick + 1)} 步 · 过期块 {self.buffer.stale_chunks} · '
                 f'跟随差 {self.tracking_status.get("following_error_deg", 0):.2f}°',
+                flush=True
+            )
+            joint_diagnostics = {
+                name: {
+                    'policy_target_action_deg': round(float(target[index]), 2),
+                    'limited_command_action_deg': round(float(result[index]), 2),
+                    'measured_action_deg': round(float(measured[index]), 2),
+                    'following_error_motor_deg': round(
+                        float((result[index] - measured[index]) * directions[index]), 2
+                    ),
+                }
+                for index, name in enumerate(self.names)
+            }
+            print(
+                f'[异步 {self.policy_label}] 逐关节诊断 · ' +
+                json.dumps({
+                    'lead_limited': bool(self.tracking_status.get('lead_limited', False)),
+                    'joints': joint_diagnostics,
+                }, ensure_ascii=False, separators=(',', ':')),
                 flush=True
             )
 

@@ -16,6 +16,43 @@
 import json
 from pathlib import Path
 
+WALLX_POLICY_TYPE = 'wallx'
+WALLX_REQUIRED_FILES = (
+    'model.safetensors',
+    'config.json',
+    'config.yml',
+    'norm_stats.json',
+    'preprocessor_config.json',
+    'tokenizer.json',
+    'tokenizer_config.json',
+)
+
+
+def wallx_config(path):
+    """Return the native Wall-X training config, or None for other formats."""
+    path = Path(path)
+    if not all((path / name).is_file() for name in WALLX_REQUIRED_FILES):
+        return None
+    try:
+        text = (path / 'config.yml').read_text('utf-8')
+        try:
+            cfg = json.loads(text)
+        except json.JSONDecodeError:
+            import yaml
+            cfg = yaml.load(text, Loader=yaml.FullLoader)
+    except Exception:
+        return None
+    if not isinstance(cfg, dict) or cfg.get('model_type') != 'qwen2_5':
+        return None
+    task = cfg.get('task') or {}
+    if not isinstance(task.get('dof_config'), dict) or not task.get('dof_config'):
+        return None
+    return cfg
+
+
+def is_wallx_checkpoint(path) -> bool:
+    return wallx_config(path) is not None
+
 
 def training_mode(params):
     """提取并校验训练模式（从头训练 scratch 还是基于已有模型微调 finetune）。"""
@@ -56,8 +93,26 @@ def read_policy(path):
     """读取并解析模型的 config.json 配置文件。"""
     try:
         cfg = json.loads((path / 'config.json').read_text('utf-8'))
-        if not isinstance(cfg, dict) or not cfg.get('type'):
-            raise ValueError('模型缺少策略类型')
+        if not isinstance(cfg, dict):
+            raise ValueError('模型配置不是有效的字典')
+        if not cfg.get('type'):
+            # 兼容 HuggingFace / LingBot-VLA 等多模态具身基座大模型规范
+            if cfg.get('model_type') == 'lingbotvla' or any('LingbotVla' in str(x) for x in cfg.get('architectures', [])):
+                cfg['type'] = 'lingbotvla'
+            elif is_wallx_checkpoint(path):
+                wallx = wallx_config(path)
+                task = wallx.get('task') or {}
+                horizon = int(task.get('action_horizon_flow') or task.get('action_horizon') or 32)
+                cfg.update(
+                    type=WALLX_POLICY_TYPE,
+                    chunk_size=horizon,
+                    n_action_steps=horizon,
+                    action_mode='flow',
+                    norm_key='seeed_all',
+                    native_checkpoint=True,
+                )
+            else:
+                raise ValueError('模型缺少策略类型')
         return cfg
     except (OSError, ValueError) as exc:
         raise ValueError(f'模型配置无法读取：{exc}') from exc

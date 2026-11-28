@@ -25,6 +25,11 @@ class TrainingMetricTests(unittest.TestCase):
         self.assertIsNone(parse_metric('loss=0.1')['step'])
         self.assertEqual(parse_metric('global_step=20000 loss=1.5e-3')['value'], .0015)
 
+    def test_train_and_validation_losses_are_tagged_separately(self):
+        self.assertEqual(parse_metric('step=120 train_loss=0.20')['kind'], 'train')
+        self.assertEqual(parse_metric('step=120 val_loss=0.18')['kind'], 'val')
+        self.assertEqual(parse_metric('[Validation] step 120 | val_loss 0.1750')['step'], 120)
+
     def test_invalid_metrics_are_not_published(self):
         for line in ['loss=nan', 'loss=inf', 'loss=1e999', '{"type":"metric","step":12,"loss":"nan"}']:
             with self.subTest(line=line), patch.object(main.HUB, 'loss') as loss:

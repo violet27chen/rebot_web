@@ -88,7 +88,6 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 
 /* ---------- 图标：全部为内联 SVG 线条图标，不使用 emoji ---------- */
 .ico { width: 16px; height: 16px; flex: none; display: block; }
-.brand-mark .brand-ico { width: 20px; height: 20px; }
 .nav-ico { opacity: .8; }
 .nav a.active .nav-ico { opacity: 1; }
 .head-ico { width: 19px; height: 19px; color: var(--accent); }
@@ -178,18 +177,6 @@ button .ico, .btn .ico { width: 15px; height: 15px; opacity: .85; }
 }
 .brand { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 0 6px; }
 .brand strong { font-size: 14px; }
-.brand-logo {
-  display: flex; align-items: center; justify-content: center;
-  width: 100%; max-width: 176px;
-  background: #0f172a; border-radius: 8px; padding: 8px 10px;
-}
-.brand-logo img { width: 100%; height: auto; display: block; }
-.brand-mark {
-  width: 32px; height: 32px; border-radius: 7px;
-  background: var(--accent-soft); color: var(--accent);
-  display: grid; place-items: center; font-weight: 700; font-size: 12px;
-  letter-spacing: .5px; flex: none;
-}
 .brand strong { display: block; font-size: 14px; line-height: 1.3; }
 .brand small { display: block; color: var(--text-3); font-size: 11px; line-height: 1.4; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
@@ -205,7 +192,6 @@ button .ico, .btn .ico { width: 15px; height: 15px; opacity: .85; }
   padding: 0 8px 4px; line-height: 1.7;
   display: flex; flex-direction: column; gap: 10px;
 }
-.side-foot .brand-logo { max-width: 164px; }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
 .top {
@@ -490,6 +476,16 @@ select.is-loading { border-color: var(--accent); background: var(--accent-soft);
 /* ---------- 图表 ---------- */
 .chart-wrap { border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); padding: 10px; }
 .chart-wrap canvas { display: block; width: 100%; height: 220px; }
+.chart-wrap.zoomable { cursor: zoom-in; position: relative; transition: border-color .15s ease; }
+.chart-wrap.zoomable:hover { border-color: var(--accent); }
+.chart-wrap.zoomable::after {
+  content: '点击放大预览'; position: absolute; top: 8px; right: 12px;
+  font-size: 11px; color: var(--text-2); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 4px; padding: 2px 7px;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+  opacity: 0; pointer-events: none; transition: opacity .15s ease;
+}
+.chart-wrap.zoomable:hover::after { opacity: 0.95; }
 
 /* ---------- 按钮就地反馈（进度显示在按钮所在卡片内） ---------- */
 .inline-feedback {
@@ -586,6 +582,10 @@ button.is-busy, .btn.is-busy { outline: 2px solid var(--warn); outline-offset: 2
 .modal-mask {
   position: fixed; inset: 0; z-index: 9000; display: grid; place-items: center;
   padding: 18px; background: rgba(16, 24, 40, .42);
+}
+.loss-chart-modal { overscroll-behavior: contain; touch-action: none; }
+html.loss-modal-open, body.loss-modal-open {
+  overflow: hidden !important; overscroll-behavior: none;
 }
 .client-modal {
   width: min(580px, 100%); max-height: 86vh; overflow-y: auto;
@@ -744,7 +744,7 @@ input[type="file"]::file-selector-button:hover {
 .notify-modal.ok { border-top: 3px solid #1e8e4e; }
 .notify-modal.ok .notify-ico { background: #e9f7ef; color: #1e8e4e; }
 
-/* AI 自动标注遮罩：挡住画布，防止误以为没反应去手动标注 */
+/* 自动标注遮罩：挡住画布，防止误以为没反应去手动标注 */
 .ai-overlay {
   position: absolute; inset: 0; z-index: 6;
   display: flex; align-items: center; justify-content: center;
@@ -830,7 +830,6 @@ html[data-theme="dark"] { --text-3: #a1acbc; --subtle-fg: #b1bbca; }
 .brand:hover { text-decoration: none; }
 .brand strong { font-size: 16px; letter-spacing: -.3px; }
 .brand small { margin-top: 5px; color: var(--text-2); }
-.brand-mark { width: 36px; height: 36px; }
 .nav { gap: 22px; }
 .nav-label { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 0 12px 7px; letter-spacing: 1px; }
 .nav a { min-height: 40px; border-radius: 8px; padding: 9px 12px; }
@@ -1179,3 +1178,11 @@ button, .btn { border-radius: 8px; min-height: 38px; }
 @media(max-width:900px){.monitor-model-binding{font-size:8px;padding:1px 3px}}
 .camera-res{margin:6px 0;font-size:12px}.camera-res select{margin-left:6px}
 .camera-res{margin:6px 0;font-size:12px}.camera-res select{margin-left:6px}
+
+
+.viewer-seek { display:block; width:100%; margin:12px 0 4px; }
+.viewer-trim-track { position:relative; height:6px; margin:0 8px; border-radius:4px; background:var(--border); overflow:hidden; }
+.viewer-trim-track span { position:absolute; top:0; bottom:0; background:#3b82f6; }
+.viewer-frame-controls { margin-top:10px; }
+.viewer-trim-loop { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+.viewer-trim-loop input { width:auto; }

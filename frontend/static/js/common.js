@@ -15,19 +15,13 @@
     { id: "teleop",  label: "遥操作",     href: "/p/teleop",  ico: "gamepad" },
     { id: "dataset", label: "训练数据",   href: "/p/dataset", ico: "database" },
     { id: "viewer",  label: "数据查看",   href: "/p/viewer",  ico: "play" },
-    { id: "yolo",    label: "视觉数据",   href: "/p/yolo",    ico: "grid" },
     { id: "train",   label: "模型训练",   href: "/p/train",   ico: "cpu" },
     { id: "eval",    label: "快递分拣",   href: "/p/eval",    ico: "chart" },
-    { id: "setup",   label: "环境安装",   href: "/p/setup",   ico: "package" },
     { id: "logs",    label: "日志与命令", href: "/p/logs",    ico: "terminal" }
   ];
 
   /* ---------------- 图标库：全部为内联 SVG 线条图标，不使用 emoji ---------------- */
   var ICONS = {
-    brand:    '<path d="M3 20.5h6.5"/><path d="M6.2 20.5v-5.2l6-4"/>' +
-              '<circle cx="6.2" cy="15.3" r="1.6"/><path d="M12.2 11.3 16 5.2"/>' +
-              '<circle cx="12.2" cy="11.3" r="1.6"/>' +
-              '<path d="M16 5.2l3.7 1.6M19.7 6.8l-.6 3.8M16 5.2l2.9-2"/>',
     home:     '<path d="M3.2 10.6 12 3.4l8.8 7.2"/><path d="M5.5 9.4v11.2h13V9.4"/>' +
               '<path d="M9.6 20.6v-6.2h4.8v6.2"/>',
     plug:     '<path d="M8.5 3v5M15.5 3v5"/><rect x="5" y="8" width="14" height="6.5" rx="1.6"/>' +
@@ -219,6 +213,9 @@
     fbTouchPending();
     try {
       var opt = { method: method, signal: ctrl.signal, headers: {} };
+      // 状态/指标接口必须绕过浏览器 HTTP 缓存；否则后台标签页恢复后可能继续
+      // 使用旧响应，表现为必须整页刷新才看到最新数据。
+      if (method === "GET") opt.cache = "no-store";
       // 让后端日志能区分是哪台访问设备发起的操作（仅是名称，不含任何硬件状态）
       // HTTP 头只允许 ASCII：中文设备名必须 URL 编码，否则 fetch 会直接抛错
       var who = clientPrefs().alias.trim().slice(0, 40);
@@ -633,7 +630,7 @@
     e.preventDefault();
     action(async function () {
       await API.post("/api/stop", {});
-      ok("已请求停止，正在结束动作与慢速收工");
+      ok("已请求停止，正在结束动作与受控收工");
     });
   });
 
@@ -1760,25 +1757,31 @@
 
   /* ---------------- Loss 折线图 ---------------- */
   function lossSeries(limit) {
-    var points=[],run=null,retired=new Set(),lastStep=-1,lastTs=0,unit='step';
+    var trainPoints=[],valPoints=[],run=null,retired=new Set(),unit='step';
+    var lastStep={train:-1,val:-1},lastTs={train:0,val:0};
     function begin(id){
       if(!id||id===run||retired.has(id))return false;
       if(run)retired.add(run);if(retired.size>20)retired.delete(retired.values().next().value);
-      run=id;points=[];lastStep=-1;lastTs=0;unit='step';return true;
+      run=id;trainPoints=[];valPoints=[];lastStep={train:-1,val:-1};lastTs={train:0,val:0};unit='step';return true;
     }
-    return {begin:begin,clear:function(){points=[];},points:function(){return points.slice();},unit:function(){return unit;},
+    return {begin:begin,clear:function(){trainPoints=[];valPoints=[];},points:function(){return trainPoints.slice();},
+      trainPoints:function(){return trainPoints.slice();},valPoints:function(){return valPoints.slice();},unit:function(){return unit;},
       add:function(ev){
-        if(ev.type!=='loss'||typeof ev.value!=='number'||!Number.isFinite(ev.value)||ev.kind&&!ev.kind.startsWith('train'))return false;
+        if(ev.type!=='loss'||typeof ev.value!=='number'||!Number.isFinite(ev.value))return false;
+        var metricKind=String(ev.kind||'train');
+        var seriesKind=metricKind.startsWith('val')?'val':metricKind.startsWith('train')?'train':'';
+        if(!seriesKind)return false;
         if(ev.job_id&&retired.has(ev.job_id))return false;
         var step=Number(ev.step),nextUnit=ev.step_unit||'step';
         if(ev.step===null||ev.step===undefined||!Number.isFinite(step)||step<0)return false;
         if(ev.job_id)begin(ev.job_id);
-        if(step<lastStep||ev.ts&&ev.ts<lastTs)return false;
-        if(points.length&&nextUnit!==unit)return false;
+        var points=seriesKind==='val'?valPoints:trainPoints;
+        if(step<lastStep[seriesKind]||ev.ts&&ev.ts<lastTs[seriesKind])return false;
+        if((trainPoints.length||valPoints.length)&&nextUnit!==unit)return false;
         var last=points[points.length-1];
         if(last&&last.step===step){if(last.value===ev.value)return false;last.value=ev.value;}
         else points.push({step:step,value:ev.value});
-        lastStep=step;lastTs=Number(ev.ts)||lastTs;unit=nextUnit;
+        lastStep[seriesKind]=step;lastTs[seriesKind]=Number(ev.ts)||lastTs[seriesKind];unit=nextUnit;
         if(points.length>(limit||600))points.shift();return true;
       }};
   }
@@ -1798,29 +1801,66 @@
     var muted = (cs.getPropertyValue("--text-3") || "#8b93a0").trim();
     var text = (cs.getPropertyValue("--text-2") || "#5b6b82").trim();
     var surf = (cs.getPropertyValue("--surface") || "#ffffff").trim();
+    var warn = (cs.getPropertyValue("--warn") || "#b45309").trim();
     ctx.clearRect(0, 0, w, h);
 
-    var raw = (data || []).map(function (d, i) {
-      if (d && typeof d === "object") {
-        return { x: Number(d.step !== undefined ? d.step : i), y: Number(d.value) };
-      }
-      return { x: i, y: Number(d) };
-    }).filter(function (p) { return isFinite(p.x) && isFinite(p.y); });
-    raw.sort(function (a, b) { return a.x - b.x; });
-    // 同一步可能打多条 loss：按 step 求平均，避免竖线/锯齿
-    var pts = [];
-    raw.forEach(function (p) {
-      var last = pts[pts.length - 1];
-      if (last && Math.abs(last.x - p.x) < 1e-9) {
-        last._sum += p.y;
-        last._n += 1;
-        last.y = last._sum / last._n;
-      } else {
-        pts.push({ x: p.x, y: p.y, _sum: p.y, _n: 1 });
-      }
-    });
+    function normalize(rawData) {
+      var raw = (rawData || []).map(function (d, i) {
+        if (d && typeof d === "object") {
+          return { x: Number(d.step !== undefined ? d.step : i), y: Number(d.value) };
+        }
+        return { x: i, y: Number(d) };
+      }).filter(function (p) { return isFinite(p.x) && isFinite(p.y); });
+      raw.sort(function (a, b) { return a.x - b.x; });
+      var points = [];
+      raw.forEach(function (p) {
+        var last = points[points.length - 1];
+        if (last && Math.abs(last.x - p.x) < 1e-9) {
+          last._sum += p.y;
+          last._n += 1;
+          last.y = last._sum / last._n;
+        } else {
+          points.push({ x: p.x, y: p.y, _sum: p.y, _n: 1 });
+        }
+      });
+      return points;
+    }
 
-    var pad = { l: 80, r: 24, t: 14, b: 56 };
+    var palette = [line, "#16a34a", warn, "#9333ea", "#0891b2"];
+    var specs = Array.isArray(options.series) && options.series.length
+      ? options.series
+      : [{ name: options.seriesName || "", data: data }];
+    var rendered = specs.map(function (spec, index) {
+      return {
+        name: spec.name || ("Series " + (index + 1)),
+        color: spec.color || palette[index % palette.length],
+        points: normalize(spec.data)
+      };
+    });
+    var pts = [];
+    rendered.forEach(function (series) { pts = pts.concat(series.points); });
+    pts.sort(function (a, b) { return a.x - b.x; });
+    var namedSeries = rendered;
+
+    // 预计算图例自动换行布局，避免多曲线图例超出画布右边界
+    ctx.font = "11px -apple-system, Segoe UI, sans-serif";
+    var legendItems = [];
+    var legendRows = 1;
+    if (namedSeries.length > 1) {
+      var lxCursor = 88;
+      var maxLegendX = Math.max(260, w - 24);
+      namedSeries.forEach(function (series) {
+        var itemW = 36 + ctx.measureText(series.name).width;
+        if (lxCursor > 88 && lxCursor + itemW > maxLegendX) {
+          legendRows += 1;
+          lxCursor = 88;
+        }
+        legendItems.push({ series: series, x: lxCursor, row: legendRows - 1 });
+        lxCursor += itemW;
+      });
+    }
+
+    var pad = { l: 80, r: 24, t: namedSeries.length > 1 ? (16 + legendRows * 16 + 8) : 14, b: 56 };
     var iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
     ctx.strokeStyle = grid;
     ctx.fillStyle = muted;
@@ -1830,7 +1870,9 @@
     function axes(){
       ctx.save();ctx.fillStyle=text;ctx.font='12px -apple-system, Segoe UI, sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
       ctx.fillText(xLabel,pad.l+iw/2,h-12);ctx.translate(14,pad.t+ih/2);ctx.rotate(-Math.PI/2);ctx.fillText(yLabel,0,0);ctx.restore();
-      canvas.setAttribute('role','img');canvas.setAttribute('aria-label','X 轴：'+xLabel+'；Y 轴：'+yLabel+(pts.length?'；范围 '+pts[0].x+' 至 '+pts[pts.length-1].x:'；等待指标'));
+      canvas.setAttribute('role','img');canvas.setAttribute('aria-label','X 轴：'+xLabel+'；Y 轴：'+yLabel+
+        (namedSeries.length?'；序列 '+namedSeries.map(function(s){return s.name;}).join('、'):'；等待指标')+
+        (pts.length?'；范围 '+pts[0].x+' 至 '+pts[pts.length-1].x:''));
     }
 
     if (!pts.length) {
@@ -1893,42 +1935,190 @@
     }
     ctx.textBaseline = "middle";
 
-    // 折线 + 面积
-    ctx.beginPath();
-    pts.forEach(function (p, i) {
-      var px = X(p.x), py = Y(p.y);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    });
-    ctx.strokeStyle = line;
-    ctx.lineWidth = 1.8;
-    ctx.lineJoin = "round";
-    ctx.stroke();
-    if (pts.length > 1) {
-      ctx.lineTo(X(pts[pts.length - 1].x), Y(ymin));
-      ctx.lineTo(X(pts[0].x), Y(ymin));
-      ctx.closePath();
-      ctx.fillStyle = line + "14";
-      ctx.fill();
-    }
-    // 数据点（少的时候画点）
-    if (pts.length <= 120) {
-      pts.forEach(function (p) {
+    // 每条序列独立绘制，多曲线共用坐标轴并做末端数值避让。
+    var endLabels = [];
+    rendered.forEach(function (series) {
+      if (!series.points.length) return;
+      if (rendered.length === 1 && series.points.length > 1) {
         ctx.beginPath();
-        ctx.arc(X(p.x), Y(p.y), 2.4, 0, Math.PI * 2);
-        ctx.fillStyle = line;
+        series.points.forEach(function (p, i) {
+          var px = X(p.x), py = Y(p.y);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.lineTo(X(series.points[series.points.length - 1].x), Y(ymin));
+        ctx.lineTo(X(series.points[0].x), Y(ymin));
+        ctx.closePath();
+        ctx.fillStyle = series.color + "14";
         ctx.fill();
+      }
+      ctx.beginPath();
+      series.points.forEach(function (p, i) {
+        var px = X(p.x), py = Y(p.y);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = series.color;
+      ctx.lineWidth = 1.8;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+      if (series.points.length <= 120) {
+        series.points.forEach(function (p) {
+          ctx.beginPath();
+          ctx.arc(X(p.x), Y(p.y), 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = series.color;
+          ctx.fill();
+        });
+      }
+      var last = series.points[series.points.length - 1];
+      var lx = X(last.x), ly = Y(last.y);
+      ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2);
+      ctx.fillStyle = series.color; ctx.fill();
+      ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke();
+      endLabels.push({
+        lx: lx,
+        labelY: Math.max(pad.t + 8, Math.min(pad.t + ih - 8, ly - 10)),
+        text: fmt(last.y),
+        color: series.color
+      });
+    });
+    if (endLabels.length) {
+      endLabels.sort(function (a, b) { return a.labelY - b.labelY; });
+      for (var li = 1; li < endLabels.length; li++) {
+        if (endLabels[li].labelY - endLabels[li - 1].labelY < 13) {
+          endLabels[li].labelY = Math.min(pad.t + ih - 8, endLabels[li - 1].labelY + 13);
+        }
+      }
+      for (var lj = endLabels.length - 2; lj >= 0; lj--) {
+        if (endLabels[lj + 1].labelY - endLabels[lj].labelY < 13) {
+          endLabels[lj].labelY = Math.max(pad.t + 8, endLabels[lj + 1].labelY - 13);
+        }
+      }
+      endLabels.forEach(function (item) {
+        ctx.fillStyle = item.color;
+        ctx.font = "11px -apple-system, Segoe UI, sans-serif";
+        ctx.textAlign = item.lx > w - 90 ? "right" : "left";
+        ctx.fillText(item.text, item.lx + (item.lx > w - 90 ? -8 : 8), item.labelY);
       });
     }
-    // 最新点高亮 + 数值
-    var last = pts[pts.length - 1];
-    var lx = X(last.x), ly = Y(last.y);
-    ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2);
-    ctx.fillStyle = line; ctx.fill();
-    ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke();
-    ctx.fillStyle = line;
-    ctx.textAlign = lx > w - 90 ? "right" : "left";
-    ctx.fillText(fmt(last.y), lx + (lx > w - 90 ? -8 : 8), ly - 10);
+    if (legendItems.length > 1) {
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.font = "11px -apple-system, Segoe UI, sans-serif";
+      legendItems.forEach(function (item) {
+        var rowY = 16 + item.row * 16;
+        ctx.strokeStyle = item.series.color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(item.x, rowY);
+        ctx.lineTo(item.x + 16, rowY);
+        ctx.stroke();
+        ctx.fillStyle = item.series.color;
+        ctx.fillText(item.series.name, item.x + 22, rowY);
+      });
+    }
     axes();
+  }
+
+  function remoteLossConfig(remoteMetrics, pts, valPts, viewMode) {
+    var mode = viewMode || "all";
+    var list = Array.isArray(pts) ? pts : [];
+    var valsList = Array.isArray(valPts) ? valPts : [];
+    var hasMetric = function (key) {
+      return list.some(function (p) { return p && p[key] !== null && p[key] !== undefined && isFinite(Number(p[key])); });
+    };
+    var extract = function (key) {
+      return list
+        .filter(function (p) { return p && p[key] !== null && p[key] !== undefined && isFinite(Number(p[key])); })
+        .map(function (p) { return { step: p.step, value: Number(p[key]) }; });
+    };
+    var hasVla = hasMetric("vla_loss");
+    var hasDepth = hasMetric("depth_loss");
+    var hasFutDepth = hasMetric("future_depth_loss");
+    var hasFutVideo = hasMetric("future_video_loss");
+    var hasWorldModel = !!(remoteMetrics && remoteMetrics.has_world_model) || hasDepth || hasFutDepth || hasFutVideo;
+
+    var allSpecs = [
+      { key: "value", name: "Total Loss", color: "#2563eb", group: "vla", data: extract("value") },
+      { key: "vla_loss", name: "VLA Loss", color: "#16a34a", group: "vla", data: extract("vla_loss") },
+      { key: "depth_loss", name: "Depth (WM)", color: "#d97706", group: "wm", data: extract("depth_loss") },
+      { key: "future_depth_loss", name: "FutDepth (WM)", color: "#9333ea", group: "wm", data: extract("future_depth_loss") },
+      { key: "future_video_loss", name: "FutVideo (WM)", color: "#0891b2", group: "wm", data: extract("future_video_loss") }
+    ].filter(function (s) { return s.data.length > 0; });
+
+    var chosenSeries;
+    if (hasWorldModel || hasVla) {
+      if (mode === "vla") {
+        chosenSeries = allSpecs.filter(function (s) { return s.group === "vla"; });
+      } else if (mode === "wm" && (hasDepth || hasFutDepth || hasFutVideo)) {
+        chosenSeries = allSpecs.filter(function (s) { return s.group === "wm"; });
+      } else {
+        chosenSeries = allSpecs.slice();
+      }
+      if (valsList.length && mode !== "wm") {
+        chosenSeries.push({ name: "Val Loss", color: "#dc2626", data: valsList });
+      }
+      if (!chosenSeries.length) {
+        chosenSeries = [{ name: "Total Loss", color: "#2563eb", data: extract("value") }];
+      }
+    } else {
+      chosenSeries = [
+        { name: "Train Loss", color: "#2563eb", data: extract("value") },
+        { name: "Val Loss", color: "#d97706", data: valsList }
+      ];
+    }
+
+    var latest = (remoteMetrics && remoteMetrics.latest) ? remoteMetrics.latest : {};
+    var lastPt = list.length ? list[list.length - 1] : {};
+    var curStep = latest.step || lastPt.step || 0;
+    var maxSteps = latest.max_steps || 800;
+    var pct = maxSteps > 0 ? Math.min(100, (curStep / maxSteps) * 100) : 0;
+    var fmt4 = function (v) { return (v !== null && v !== undefined && isFinite(Number(v))) ? Number(v).toFixed(4) : null; };
+    var fmtEta = function (sec) {
+      if (sec === null || sec === undefined || !isFinite(Number(sec)) || Number(sec) <= 0) return "";
+      var s = Math.round(Number(sec));
+      var h = Math.floor(s / 3600);
+      var m = Math.floor((s % 3600) / 60);
+      return h > 0 ? (h + "h" + (m > 0 ? m + "m" : "")) : (m + "m");
+    };
+
+    var kpiItems = [
+      { label: "进度", value: curStep + "/" + maxSteps + " (" + pct.toFixed(1) + "%)", color: "#0f172a" }
+    ];
+    if (fmt4(lastPt.value)) kpiItems.push({ label: "Total", value: fmt4(lastPt.value), color: "#2563eb" });
+    if (fmt4(lastPt.vla_loss)) kpiItems.push({ label: "VLA", value: fmt4(lastPt.vla_loss), color: "#16a34a" });
+    if (fmt4(lastPt.depth_loss)) kpiItems.push({ label: "Depth", value: fmt4(lastPt.depth_loss), color: "#d97706" });
+    if (fmt4(lastPt.future_depth_loss)) kpiItems.push({ label: "FutDepth", value: fmt4(lastPt.future_depth_loss), color: "#9333ea" });
+    if (fmt4(lastPt.future_video_loss)) kpiItems.push({ label: "FutVideo", value: fmt4(lastPt.future_video_loss), color: "#0891b2" });
+    if (latest.step_time) kpiItems.push({ label: "单步", value: Number(latest.step_time).toFixed(1) + "s", color: "#475569" });
+    var etaStr = fmtEta(latest.eta_seconds);
+    if (etaStr) kpiItems.push({ label: "预计剩余", value: etaStr, color: "#475569" });
+
+    var host = (remoteMetrics && remoteMetrics.server) ? remoteMetrics.server : "172.16.221.13";
+    var taskName = (remoteMetrics && remoteMetrics.task) ? remoteMetrics.task : "远程微调";
+    var runState = (remoteMetrics && remoteMetrics.running) ? "运行中 · 实时监控" : "已完成/就绪";
+    var yLabel = hasWorldModel
+      ? (mode === "wm" ? "世界模型物理监督损失 (WM Loss)" : mode === "vla" ? "动作专家与总损失 (VLA Loss)" : "联合多曲线损失 (Total / VLA / WM)")
+      : "损失值（Train / Val Loss）";
+
+    var summaryParts = [
+      "[远程微调] 进度 " + curStep + "/" + maxSteps + " (" + pct.toFixed(1) + "%)"
+    ];
+    if (fmt4(lastPt.value)) summaryParts.push("Loss " + fmt4(lastPt.value));
+    if (fmt4(lastPt.vla_loss)) summaryParts.push("VLA " + fmt4(lastPt.vla_loss));
+    if (fmt4(lastPt.depth_loss)) summaryParts.push("Depth " + fmt4(lastPt.depth_loss));
+    if (fmt4(lastPt.future_depth_loss)) summaryParts.push("FutDepth " + fmt4(lastPt.future_depth_loss));
+    if (fmt4(lastPt.future_video_loss)) summaryParts.push("FutVideo " + fmt4(lastPt.future_video_loss));
+    if (latest.step_time) summaryParts.push("单步 " + Number(latest.step_time).toFixed(1) + "s");
+    if (etaStr) summaryParts.push("剩余 " + etaStr);
+
+    return {
+      hasWorldModel: hasWorldModel,
+      series: chosenSeries,
+      xLabel: "训练步数（Step · 0→" + maxSteps + "）",
+      yLabel: yLabel,
+      axesText: "X：训练步数（Step · 0→" + maxSteps + "） · Y：" + yLabel + " · " + taskName + " · " + host + "（" + runState + "）",
+      summaryText: summaryParts.join(" · "),
+      kpiItems: kpiItems
+    };
   }
 
   /* ---------------- 运行位置：服务端真机 vs 当前访问设备 ----------------
@@ -2146,7 +2336,7 @@
       <div class="app console-layout">
         <button class="shell-backdrop" id="navBackdrop" aria-label="关闭导航" hidden data-app-nofb></button>
         <aside class="side" id="mainNavigation" aria-label="主导航">
-          <a class="brand" href="/p/home"><span class="brand-mark">${icon('brand')}</span>
+          <a class="brand" href="/p/home">
             <span><strong>reBot 控制台</strong><small>双臂操作与训练 · v3.3.0</small></span></a>
           <nav class="nav">${nav}</nav>
           <div class="side-foot"><span>v3.3.0 · Ubuntu 硬件控制台</span><a href="/">启动向导</a></div>
@@ -2520,10 +2710,10 @@
       tile.card.style.borderColor = sc.found > 0 ? "#16a34a" : (sc.label_rois > 0 ? "#f59e0b" : "var(--border,#cbd5e1)");
       tile.title.innerHTML = esc(sc.name) + ' <span class="muted">(' + esc(sc.source) + ')</span>';
       tile.badgeWrap.innerHTML = sc.found > 0
-        ? '<span class="badge ok">✅ 已识别面单</span>'
+        ? '<span class="badge ok">已识别面单</span>'
         : (sc.label_rois > 0
-          ? '<span class="badge warn">🎯 已框选白色面单</span>'
-          : (sc.ok ? '<span class="badge">🔍 扫描中</span>' : '<span class="badge err">未就绪</span>'));
+          ? '<span class="badge warn">已框选白色面单</span>'
+          : (sc.ok ? '<span class="badge">扫描中</span>' : '<span class="badge err">未就绪</span>'));
       tile.hint.textContent = sc.found > 0
         ? (opts.foundHint || "已识别快递单号并写入文件")
         : (sc.exposure_hint || (sc.label_rois > 0 ? "已定位白色面单，若反光或距离较远可稍靠近镜头" : "将快递面单朝向该相机即可自动框选识别"));
@@ -2550,7 +2740,7 @@
     mountEnvLocation: mountEnvLocation,
     mountLerobotCard: mountLerobotCard,
     envLocation: function () { return envLocCtl; },
-    chart: chart, lossSeries: lossSeries, lossAxes: lossAxes, setTheme: setTheme, themePref: themePref,
+    chart: chart, lossSeries: lossSeries, lossAxes: lossAxes, remoteLossConfig: remoteLossConfig, setTheme: setTheme, themePref: themePref,
     modalHost: modalHost,
     clientPrefs: clientPrefs, setClientPrefs: setClientPrefs,
     runtime: function () { return runtimeInfo; },

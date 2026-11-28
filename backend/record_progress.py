@@ -21,9 +21,18 @@ LeRobot 数据集原生保存阶段进度上报补丁 (LeRobot Dataset Save Prog
    以稳定的单进程串行编码保证百分之百安全落盘。
 """
 import functools
+import os
 import signal
 import threading
 import time
+
+
+SAVE_FAILURE_ENV = "REBOT_RECORD_SAVE_FAILED"
+
+
+def _mark_save_failed():
+    """Force the recording exit path to keep motor torque instead of homing/disabling."""
+    os.environ[SAVE_FAILURE_ENV] = "1"
 
 
 class _defer_signals:
@@ -111,6 +120,7 @@ def install(dataset_module):
             print(f'[剧集保存] 已完成 · 用时 {time.monotonic() - started:.1f}s', flush=True)
             return result
         except BaseException:
+            _mark_save_failed()
             print(f'[剧集保存] 失败于：{self._rebot_save_stage}；保留原始数据供排查', flush=True)
             raise
         finally:
@@ -132,6 +142,7 @@ def install(dataset_module):
                     self.save_episode(parallel_encoding=False)
                     print(f'[数据集保护] 未保存剧集已成功落盘编码！总剧集数: {self.num_episodes}', flush=True)
                 except Exception as exc:
+                    _mark_save_failed()
                     print(f'[数据集保护] 自动保存未完成：{exc}', flush=True)
         return original_finalize(self, *args, **kwargs)
 

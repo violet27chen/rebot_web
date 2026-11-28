@@ -13,7 +13,7 @@
       if(!ports.every(Boolean))throw new Error('请先配置从臂串口');
       var status=await A.api.get('/api/status'),job=status.running?status.job:null;
       if(job&&job.kind!=='eval')throw new Error('当前运行的是其他任务，未停止任务或发送归零指令');
-      if(!await A.confirm('目标：'+ports.join('、')+'\n'+(job?'先结束当前策略评估并等待串口释放，再':'即将')+'从实测当前位置慢速归零，到位后失能并释放串口。\n'+(dual?'双臂同时收回，每阶段按较远一侧的耗时同步，全部到位后失能。\n':'')+'请确认回零路径无障碍、机械臂有支撑、夹爪内没有包裹。',{title:'确认一键收工归零并失能'}))return false;
+      if(!await A.confirm('目标：'+ports.join('、')+'\n'+(job?'先结束当前策略评估并等待串口释放，再':'即将')+'从实测当前位置受控归零，到位后失能并释放串口。\n'+(dual?'双臂同时收回，每阶段按较远一侧的耗时同步，全部到位后失能。\n':'')+'请确认回零路径无障碍、机械臂有支撑、夹爪内没有包裹。',{title:'确认一键收工归零并失能'}))return false;
       var fresh=await A.api.get('/api/status');
       if(fresh.running&&(!job||fresh.job.job_id!==job.job_id||fresh.job.kind!=='eval'))throw new Error('当前任务已变化，请重新确认收工');
       if(fresh.running){
@@ -27,7 +27,7 @@
       }
       if(window.WORKSPACE)await window.WORKSPACE.flush();
       var result=await A.api.post('/api/devices/home-and-disable',{confirm:true,expected_ports:ports},15000);
-      await A.refreshStatus();A.toast('已启动慢速收工归零，到位后失能；进度见全局任务日志','ok');return result;
+      await A.refreshStatus();A.toast('已启动收工归零，到位后失能；进度见全局任务日志','ok');return result;
     }finally{homingRequest=false;update(current);}
   }
   function key(job){return job ? String(job.job_id||job.name||job.job)+'/'+String(job.prompt_id||0) : '';}
@@ -40,7 +40,7 @@
     button.textContent=waiting?'等待输入 · 点击处理':'命令输入';
     button.classList.toggle('primary',waiting);
     homeButton.disabled=!!current||homingRequest;
-    homeButton.title=current?'先结束当前动作，再收工归零并失能':'按当前单臂 / 双臂配置，低速归零、检查到位、失能并释放串口';
+    homeButton.title=current?'先结束当前动作，再收工归零并失能':'按当前单臂 / 双臂配置，受控归零、检查到位、失能并释放串口';
     if(dialog.open&&(!current||openedKey!==nextKey||(openedAwaiting&&!waiting)))close();
     if(waiting&&nextKey!==dismissedKey&&!dialog.open)open();
   }

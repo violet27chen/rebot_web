@@ -18,8 +18,13 @@
 import math
 
 # 默认全局安全运动学边界常量
-HOME_SPEED_RAD_S = 0.20      # 默认回零最高关节角速度 (rad/s)，约 11.5 deg/s
-HOME_ACCEL_RAD_S2 = 0.25     # 默认回零最高关节角加速度 (rad/s²)，保持平滑起停
+HOME_SPEED_RAD_S = 0.50      # 默认回零最高关节角速度 (rad/s)，约 28.6 deg/s
+HOME_ACCEL_RAD_S2 = 0.75     # 默认回零最高关节角加速度 (rad/s²)，保持平滑起停
+HOME_MAX_SPEED_RAD_S = 0.75
+HOME_MAX_ACCEL_RAD_S2 = 1.0
+HOME_COMMAND_SPEED_RAD_S = 0.75
+HOME_FOLLOWING_ERROR_RAD = 0.25
+HOME_FOLLOWING_ERROR_SAMPLES = 3
 HOME_HZ = 50.0               # 默认控制循环离散采样频率 (50Hz，每步 20ms)
 
 
@@ -62,7 +67,9 @@ def trajectory(start, target, *, speed=HOME_SPEED_RAD_S, acceleration=HOME_ACCEL
 
     # 步骤 2：校验运动学约束参数的物理合理性（严格限定上限，杜绝配置危险高速）
     if not all(math.isfinite(v) for v in (speed, acceleration, hz, min_duration)) or \
-       not (0 < speed <= 0.3) or not (0 < acceleration <= 0.4) or not (10 <= hz <= 100) or min_duration < 0:
+       not (0 < speed <= HOME_MAX_SPEED_RAD_S) or \
+       not (0 < acceleration <= HOME_MAX_ACCEL_RAD_S2) or \
+       not (10 <= hz <= 100) or min_duration < 0:
         raise ValueError('归零速度、加速度或采样频率无效')
 
     # 步骤 3：计算各关节中最大的运动位移（弧度绝对值）

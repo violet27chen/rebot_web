@@ -2,6 +2,7 @@ import ast
 from contextlib import nullcontext
 import logging
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
@@ -136,6 +137,65 @@ class WebCommandTests(unittest.TestCase):
 
 
 class ManualStopDatasetSafetyTests(unittest.TestCase):
+    def test_save_failure_marks_process_for_keep_pose_exit(self):
+        from backend.record_progress import SAVE_FAILURE_ENV, install
+
+        class FakeDataset:
+            _wait_image_writer = lambda self: None
+            _save_episode_data = lambda self: {}
+
+            def save_episode(self, *args, **kwargs):
+                raise ValueError("episode has no frames")
+
+            def finalize(self):
+                pass
+
+        install(NS(LeRobotDataset=FakeDataset))
+        dataset = FakeDataset()
+        dataset.episode_buffer = {"size": 0}
+        dataset.meta = NS(video_keys=[])
+        dataset.vcodec = "h264"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(SAVE_FAILURE_ENV, None)
+            with self.assertRaisesRegex(ValueError, "no frames"):
+                dataset.save_episode()
+            self.assertEqual(os.environ.get(SAVE_FAILURE_ENV), "1")
+
+    def test_failed_save_exit_never_homes_or_disables_followers(self):
+        from backend import record_entry
+
+        class Motor:
+            def __init__(self):
+                self.timeout = None
+                self.disabled = False
+                self.closed = False
+
+            def set_can_timeout_ms(self, value):
+                self.timeout = value
+
+            def clear_error(self):
+                pass
+
+            def disable(self):
+                self.disabled = True
+
+            def close(self):
+                self.closed = True
+
+        bus = NS(close=Mock())
+        follower = NS(
+            motors={name: Motor() for name in ("1", "2", "3", "4", "5", "6", "7")},
+            bus=bus,
+            cameras={"top": NS(disconnect=Mock())},
+        )
+        with patch.dict(os.environ, {"REBOT_RECORD_SAVE_FAILED": "1"}, clear=False):
+            record_entry._failure_safe_disconnect(follower)
+        self.assertTrue(all(motor.timeout == 600000 for motor in follower.motors.values()))
+        self.assertTrue(all(motor.closed for motor in follower.motors.values()))
+        self.assertFalse(any(motor.disabled for motor in follower.motors.values()))
+        bus.close.assert_called_once()
+        follower.cameras["top"].disconnect.assert_called_once()
+
     def test_record_loop_keyboard_interrupt_preserves_recorded_frames(self):
         from backend.record_progress import install_loop_progress
         events = {'stop_recording': False, 'exit_early': False, 'rerecord_episode': True}

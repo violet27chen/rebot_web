@@ -1,0 +1,2 @@
+# Install in a NEW remote Python >=3.12 environment, never in the robot control environment.
+lerobot[training,lingbot_vla_v2,peft] @ git+https://github.com/huggingface/lerobot.git@b00571809f7cab69abeee19744d8dd3c18977aa2

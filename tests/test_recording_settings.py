@@ -12,7 +12,11 @@ class RecordingSettingsTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         self.cfg=copy.deepcopy(main.DEFAULT_CONFIG)
-        self.cfg['cameras']=[{'name':name,'index_or_path':n,'width':1920,'height':1080,'fps':30} for name,n in [('左',0),('顶部',4),('右',6)]]
+        self.cfg['cameras']=[
+            {'name': name, 'feature_name': feature, 'index_or_path': n,
+             'width': 1920, 'height': 1080, 'fps': 30}
+            for name, feature, n in [('左', 'left', 0), ('顶部', 'depth', 4), ('右', 'right', 6)]
+        ]
     def test_only_recording_outputs_resize_and_all_three_views_remain(self):
         cams=recording_cameras(self.cfg,self.root)
         self.assertEqual(len(cams),3)
@@ -22,11 +26,17 @@ class RecordingSettingsTests(unittest.TestCase):
         self.assertIn('--dataset.vcodec=h264',cmd)
         self.assertIn('--dataset.video_encoding_batch_size=1',cmd)
         self.assertTrue(any('resize_to_config: true' in arg for arg in cmd))
+        camera_arg = next(arg for arg in cmd if arg.startswith('--robot.cameras='))
+        self.assertIn('left', camera_arg)
+        self.assertIn('depth', camera_arg)
+        self.assertIn('right', camera_arg)
+        self.assertNotIn('顶部', camera_arg)
+        self.assertNotIn('深度相机', camera_arg)
     def test_resume_preserves_dataset_image_sizes(self):
         self.cfg['dataset'].update(resume=True,repo_id='qa/demo')
         self.cfg['dual_arm'].update(enabled=True,robot_type='bi_seeed_b601_dm_follower')
         info=self.root/'qa/demo/meta/info.json';info.parent.mkdir(parents=True)
-        features={'observation.images.left_'+c['name']:{'shape':[720,1280,3]} for c in self.cfg['cameras']}
+        features={'observation.images.left_'+c['feature_name']:{'shape':[720,1280,3]} for c in self.cfg['cameras']}
         info.write_text(json.dumps({'features':features}))
         cams=recording_cameras(self.cfg,self.root)
         self.assertTrue(all((c['width'],c['height'])==(1280,720) for c in cams))

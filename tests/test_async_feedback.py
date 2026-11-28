@@ -163,6 +163,53 @@ class SmolVLAAsyncTests(unittest.TestCase):
         self.assertFalse(policy.failed)
         self.assertGreater(max(values), 0., 'the moving suffix must eventually be executed')
 
+class LingBotEvalModeTests(unittest.TestCase):
+    def test_async_prefetch_targets_the_chunk_boundary(self):
+        from backend.lingbot_eval_entry import coherent_prefetch_lead
+        # 0.65 s at 30 Hz is about 20 ticks. The fixed 60% ratio would request
+        # ten ticks too early and leave the prefetched chunk unnecessarily old.
+        self.assertEqual(coherent_prefetch_lead(50, .6, .65, 30), 22)
+        self.assertEqual(coherent_prefetch_lead(50, .6, 0, 30), 30)
+        self.assertEqual(coherent_prefetch_lead(1, .6, .65, 30), 1)
+
+    def test_lingbot_sync_checkbox_adds_synchronous_chunk_flag(self):
+        from backend import main
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'config.json').write_text('{}')
+            cfg=copy.deepcopy(main.DEFAULT_CONFIG)
+            cfg['eval'].update(policy_path=folder, async_inference=False)
+            with patch.object(main, 'read_policy', return_value={'type':'lingbotvla'}):
+                command=main.build_command('eval', cfg)
+            self.assertIn('--synchronous_inference', command)
+
+            cfg['eval']['async_inference']=True
+            with patch.object(main, 'read_policy', return_value={'type':'lingbotvla'}):
+                command=main.build_command('eval', cfg)
+            self.assertNotIn('--synchronous_inference', command)
+
+    def test_explicit_lingbot_checkpoint_is_used_without_step_number_fallback(self):
+        from backend import lingbot_eval_entry
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            checkpoint = root / 'outputs/train/lingbotvla_step800/checkpoints/000800/pretrained_model'
+            checkpoint.mkdir(parents=True)
+            (checkpoint / 'model.safetensors.index.json').write_text('{}')
+            with patch.object(lingbot_eval_entry, 'REBOT_WEB_ROOT', root):
+                resolved = lingbot_eval_entry.resolve_model_dir(
+                    'outputs/train/lingbotvla_step800/checkpoints/000800/pretrained_model'
+                )
+            self.assertEqual(resolved, str(checkpoint.resolve()))
+
+    def test_missing_lingbot_checkpoint_does_not_fall_back_to_another_model(self):
+        from backend import lingbot_eval_entry
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            lingbot_eval_entry, 'REBOT_WEB_ROOT', Path(folder)
+        ):
+            with self.assertRaises(FileNotFoundError):
+                lingbot_eval_entry.resolve_model_dir(
+                    'outputs/train/lingbotvla_step800/checkpoints/000800/pretrained_model'
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

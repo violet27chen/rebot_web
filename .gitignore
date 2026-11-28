@@ -10,6 +10,7 @@ build/
 node_modules/
 7outputs/
 outputs/
+outputs
 yolo_datasets/
 
 # 压缩包与系统诊断包
@@ -23,7 +24,10 @@ yolo_datasets/
 # 日志与临时目录
 Log/
 logs/
+logs
+models
 *.log
+*.bak.*
 .tmp*
 .workbuddy/
 .vscode/

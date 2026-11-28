@@ -467,7 +467,10 @@ class SeeedB601FollowerBase(Robot):
 
     def safe_zero(self, step_interval_s: float = 0.02, exit_on_complete: bool = True) -> None:
         """Slow measured-pose return; never use send_action's runtime speed."""
-        from .homing_profile import trajectory, HOME_SPEED_RAD_S
+        from .homing_profile import (
+            trajectory, HOME_SPEED_RAD_S, HOME_COMMAND_SPEED_RAD_S,
+            HOME_FOLLOWING_ERROR_RAD, HOME_FOLLOWING_ERROR_SAMPLES,
+        )
         sync=getattr(self,'_coordinated_shutdown',None)
         publisher=None
         try:
@@ -506,8 +509,8 @@ class SeeedB601FollowerBase(Robot):
                     self.send_action(action);return
                 for i,name in ids.items():
                     motor=self.motors[name]
-                    if i==7:motor.send_force_pos(q[i],HOME_SPEED_RAD_S,min(.05,self.config.force_pos_torque_ration))
-                    else:motor.send_pos_vel(q[i],HOME_SPEED_RAD_S)
+                    if i==7:motor.send_force_pos(q[i],HOME_COMMAND_SPEED_RAD_S,min(.05,self.config.force_pos_torque_ration))
+                    else:motor.send_pos_vel(q[i],HOME_COMMAND_SPEED_RAD_S)
             states=read()
             if any(abs(st.pos)>4*math.pi for st in states.values()):raise RuntimeError('safe_zero: multi-turn offset outside homing range')
             if sync:sync.checkpoint()
@@ -519,10 +522,20 @@ class SeeedB601FollowerBase(Robot):
                 def hold():
                     read();send(target)
                 duration=sync.movement_duration([target[i] for i in active],[goal[i] for i in active],hold=hold) if sync else 2.
+                following_error_samples=0
                 for interval,point in trajectory([target[i] for i in active],[goal[i] for i in active],hz=1/max(.02,min(.1,step_interval_s or .02)),min_duration=duration):
                     states=read()
-                    if any(abs(states[i].pos-previous[i])>.10 for i in active):
-                        send({i:st.pos for i,st in states.items()});raise RuntimeError('safe_zero following error; holding measured pose')
+                    errors={i:abs(states[i].pos-previous[i]) for i in active}
+                    largest=max(errors.values())
+                    following_error_samples=following_error_samples+1 if largest>HOME_FOLLOWING_ERROR_RAD else 0
+                    if following_error_samples>=HOME_FOLLOWING_ERROR_SAMPLES:
+                        worst_joint=max(errors,key=errors.get)
+                        send({i:st.pos for i,st in states.items()})
+                        raise RuntimeError(
+                            f'safe_zero following error at motor {worst_joint}: '
+                            f'{largest:.2f} rad for {HOME_FOLLOWING_ERROR_SAMPLES} consecutive samples; '
+                            'holding measured pose'
+                        )
                     for i,v in zip(active,point):target[i]=v
                     send(target);previous=dict(target);time.sleep(interval)
                 deadline=time.monotonic()+8;settled=0

@@ -66,7 +66,7 @@ class HomingTests(unittest.TestCase):
             self.assertEqual(m.commands[0][0],starts[i])
             self.assertEqual(m.pos,0);self.assertEqual(m.status,0)
             self.assertEqual(m.enables,1);self.assertGreaterEqual(m.disables,1)
-            self.assertTrue(all(speed<=.5 for _,speed in m.commands))
+            self.assertTrue(all(speed<=.75 for _,speed in m.commands))
     def test_missing_feedback_never_enables_or_disables(self):
         self.motors[3].missing=True
         with self.assertRaisesRegex(RuntimeError,'没有实测反馈'):self.home()

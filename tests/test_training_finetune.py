@@ -37,9 +37,12 @@ class FineTuneTests(unittest.TestCase):
         self.config_path.write_text(json.dumps(cfg))
         self.patch = patch.object(main, 'CONFIG_FILE', self.config_path)
         self.patch.start()
+        self.outputs_patch = patch.object(main, 'OUTPUTS_DIR', self.root / 'outputs')
+        self.outputs_patch.start()
         self.client = TestClient(main.app)
 
     def tearDown(self):
+        self.outputs_patch.stop()
         self.patch.stop()
         self.temp.cleanup()
 
@@ -115,6 +118,17 @@ class FineTuneTests(unittest.TestCase):
         self.assertEqual(spawn.call_args.kwargs['env_extra']['HF_HUB_OFFLINE'], '1')
         self.assertEqual((self.model / 'model.safetensors').read_bytes(), before)
         probe.assert_not_called()
+
+    def test_output_outside_web_outputs_is_relocated_and_collisions_get_new_directory(self):
+        with patch.object(main, 'OUTPUTS_DIR', self.root / 'outputs'):
+            output = main._normalized_train_output(
+                self.root / '7outputs/train/all_xh1', 'all_xh1', 'scratch'
+            )
+            self.assertEqual(output, (self.root / 'outputs/train/all_xh1').resolve())
+            output.mkdir(parents=True)
+            duplicate = main._normalized_train_output(output, 'all_xh1', 'scratch')
+            self.assertTrue(duplicate.name.startswith('all_xh1_run_'))
+            self.assertNotEqual(duplicate, output)
 
     def test_bad_source_or_busy_job_never_spawns_training(self):
         with patch.object(main, 'require_env'), patch.object(main.STATE, 'running', return_value=False), patch.object(main, '_spawn') as spawn:

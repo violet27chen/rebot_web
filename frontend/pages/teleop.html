@@ -3,8 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>遥操作 · 机械臂控制台</title>
-  <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
-  <link rel="stylesheet" href="/static/css/style.css?v=3.5.16-20261117-04">
+  <link rel="stylesheet" href="/static/css/style.css?v=3.6.2-20261118-02">
 </head>
 <body>
   <div id="shell"></div>
@@ -12,18 +11,27 @@
     <div id="telAlert" class="alert"></div>
 
     <div class="card">
-      <div class="card-h"><h2>遥操作</h2><span class="sub">lerobot-teleoperate · 死循环在子进程中运行</span></div>
+      <div class="card-h"><h2>遥操作</h2></div>
       <div class="btn-row">
         <button class="btn primary" id="btnTeleop">开始遥操作</button>
         <button class="btn danger" id="btnStop">停止遥操作</button>
       </div>
-      <details class="device-parameters"><summary>已保存配置的遥操作命令</summary><pre class="command-preview" id="cmdPreview">正在生成命令预览…</pre></details>
-      <div class="note" style="margin-top:10px">
-        需先在「设备连接与校准」页面分别选择串口连接主从臂；未连接时后端会明确拒绝，不会静默执行。
+      <hr>
+      <div class="row" style="align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>采集悬停位</strong>
+          <span class="badge" id="teleopAlignBadge">未标记</span>
+          <span class="hint" id="recordHoverStatus" role="status">读取中…</span>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary sm" type="button" id="btnMarkRecordHover">标记当前位置</button>
+          <button class="btn subtle sm" type="button" id="btnClearRecordHover" disabled>清除标记</button>
+        </div>
       </div>
+      <details class="device-parameters" style="margin-top:12px"><summary>遥操作命令</summary><pre class="command-preview" id="cmdPreview">正在生成命令预览…</pre></details>
     </div>
 
-    <div class="grid2">
+    <div class="grid2" hidden>
       <div class="card">
         <div class="card-h"><h2>异步推理</h2><span class="sub">policy_server / robot_client</span></div>
         <form id="asyncForm">
@@ -52,8 +60,8 @@
       <div class="log" id="logPanel"></div>
     </div>
   </div>
-  <script src="/static/js/common.js?v=3.5.16-20261117-04"></script>
-  <script src="/static/js/autosave.js?v=3.5.16-20261117-04"></script>
-  <script src="/static/js/teleop.js?v=3.5.16-20261117-04"></script>
+  <script src="/static/js/common.js?v=3.7.2-20261123-text-header"></script>
+  <script src="/static/js/autosave.js?v=3.6.2-20261118-02"></script>
+  <script src="/static/js/teleop.js?v=3.7.6-20261123-ws-align"></script>
 </body>
 </html>

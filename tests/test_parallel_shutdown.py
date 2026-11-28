@@ -89,7 +89,7 @@ class GroupTests(unittest.TestCase):
         def operation(distance,group):
             values.append(group.movement_duration([distance],[0.]))
         parallel_shutdown([.1,1.],operation)
-        self.assertEqual(values,[9.375,9.375])
+        self.assertEqual(values,[3.75,3.75])
 
 
 class ExplicitHomeTests(unittest.TestCase):

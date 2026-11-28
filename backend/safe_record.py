@@ -214,8 +214,12 @@ _install_continuous_sort_hook()
 
 from lerobot.datasets import lerobot_dataset
 from backend.record_progress import install as install_save_progress, install_loop_progress
+from backend.record_tasks import install as install_episode_tasks
+from backend.record_hover import install as install_record_hover
 install_save_progress(lerobot_dataset)
+install_episode_tasks(lerobot_dataset)
 install_loop_progress(lerobot_record)
+install_record_hover(lerobot_record, lerobot_dataset)
 
 _close_async = lambda: None
 if os.environ.get('REBOT_ASYNC_ACT') == '1':

@@ -1,4 +1,32 @@
-# 第四位：单个 ACT 的快递分拣演示入口
+# 第四位：双臂快递分拣执行入口
+
+## 单模型自动指令调度
+
+在 `sorting.json` 设 `"execution_mode": "instructions"`，将 `models.complete` 指向一个按多种任务描述微调好的语言条件模型。执行台只需确认开始一次。俯视 YOLO 和面单扫码持续观察实际场景，累计稳定帧后自动选择指令。堆叠先分开、工作区外先推拢、盒袋按类别翻面、袋子面单可见但读不出时摊平。确认单号后盒子去右侧、袋子去前方。当目标连续丢失时停止当前动作并观察，只有跟踪目标连续进入正确出料区才计数。
+
+`instructions` 里的七条是示例，请在训练标注时使用相同或含义一致的短句。运行时指令随场景切换，执行台会显示实际文本和推理 PID。每次交接重新读取关节和画面、清空旧动作块，并丢弃旧请求迟到的结果。过渡期间保持当前实测姿态。
+
+现有 SmolVLA 使用同样的 LeRobot 检查点路径和相机键。对于服务器上 Robbyant 原生流程产生的 LingBot 单模型，请在本机可运行官方原生推理的环境中使用原生导出权重，并增加以下配置。路径指向本机文件，`models.complete` 仍填写原生权重目录并保留其训练输出结构与 `lingbotvla_cli.yaml`。机器人 YAML 和归一化统计必须来自同一次训练，原始输入键保持 `observation.state` 和 `action`，各14维。
+
+```json
+{
+  "lingbot_native": {
+    "repo": "/path/to/lingbot-vla-v2",
+    "robot_config": "/path/to/b601.yaml",
+    "norm_stats": "/path/to/b601_norm_stats.json",
+    "tokenizer": "/path/to/Qwen3-VL-4B-Instruct",
+    "camera_map": {
+      "observation.images.left_深度相机": "observation.images.camera_top",
+      "observation.images.left_左": "observation.images.camera_wrist_left",
+      "observation.images.left_右": "observation.images.camera_wrist_right"
+    }
+  }
+}
+```
+
+相机映射右侧填写训练 YAML 使用的原始图像键。如果训练沿用左侧名称，可省略映射。运行前填写现场 YOLO 权重、工作区、出料区和现有硬件验证参数。各动作的 `skill_entries` 仍核对训练入口范围，需要训练数据包含实际动作之间的交接姿态。可先运行 `python run_sorting.py --config sorting.json --simulate`，权重就绪后用 `--check-async` 检查模型加载与动作块，再用 `--execute` 打开执行台。
+
+原生推理接入基于 [Robbyant 官方部署代码](https://github.com/Robbyant/lingbot-vla-v2/blob/main/deploy/lingbot_vla_v2_policy.py)。当前已验证自动调度与进程间切换，原生微调权重的 GPU 和实机效果待模型产出后验证。
 
 3.5.16 将执行长度明确命名为 `n_action_steps`：`"inference": {"n_action_steps": 16, "flow_matching_steps": 0}`。模型原始 `chunk_size` 不变，每块执行长度上限为该值。0沿用检查点；旧的 `inference.chunk_size` 仍可读取，但与新字段同时出现时以 `n_action_steps` 为准。子进程重新加载检查点时也会应用执行长度设置。
 

@@ -13,7 +13,9 @@
     if (!sel) return;
     try {
       var r = await A.api.get("/api/checkpoints");
-      var list = r.checkpoints || [];
+      var list = (r.checkpoints || []).filter(function (c) {
+        return c.can_robot_eval === true || c.policy_type === 'act' || c.policy_type === 'smolvla';
+      });
       if (!list.length) {
         sel.innerHTML = '<option value="">（暂无检查点，请先训练一次）</option>';
         return;
@@ -245,13 +247,26 @@
     var option = select && select.selectedOptions[0];
     var type = option && option.dataset.policyType;
     var field = A.q('#evalForm [name="flow_matching_steps"]');
+    var maxStep = A.q('#evalForm [name="async_max_step_deg"]');
+    var maxStepHint = A.el('evalMaxStepHint');
     var hint = A.el('flowSamplerHint');
+    var asyncLabel = A.el('asyncInferenceLabel');
+    var asyncHint = A.el('asyncInferenceHint');
+    var stepLimit = (type === 'wallx' || type === 'lingbotvla') ? '8' : '5';
+    if (maxStep) maxStep.max = stepLimit;
+    if (maxStepHint) maxStepHint.textContent = '可填 0.1–' + stepLimit + '°。';
     if (!field) return;
     field.disabled = false;
     field.readOnly = type === 'act';
     if (type === 'act') field.value = '0';
     if (hint) hint.textContent = type === 'act' ? 'ACT没有Flow Matching采样器，此项不适用。' :
+      type === 'wallx' ? 'Wall-OSS-0.5 使用固定的 Flow 动作专家，本项由模型配置决定。' :
       'SmolVLA使用Flow Matching生成动作块；0沿用检查点，次数越高通常越慢。';
+    if (type === 'wallx') {
+      if (asyncLabel) asyncLabel.textContent = '异步预取推理';
+    } else {
+      if (asyncLabel) asyncLabel.textContent = '异步推理';
+    }
   }
   A.q('#evalForm [name="policy_path"]').addEventListener('change', syncFlowControls);
 
@@ -260,8 +275,16 @@
     if (!node) return;
     var job = status && status.job;
     if (status && status.running && job && job.kind === 'eval') {
-      var label = job.policy_type === 'smolvla' ? 'SmolVLA' : (job.policy_type === 'act' ? 'ACT' : '策略');
+      var isWallX = job.policy_type === 'wallx';
+      var label = isWallX ? 'Wall-OSS-0.5' : (job.policy_type === 'smolvla' ? 'SmolVLA' : (job.policy_type === 'act' ? 'ACT' : '策略'));
       var details = job.inference_details;
+      if (isWallX) {
+        node.textContent = job.inference_mode === 'async_policy' ?
+          '本次任务：' + label + ' · 异步预取推理' :
+          (job.inference_mode === 'synchronous' ? '本次任务：' + label + ' · 同步分块推理' :
+            '本次任务的推理模式请查看启动日志');
+        return;
+      }
       if (job.inference_mode === 'async_policy' && details) {
         node.textContent = '本次任务：' + label + ' · n_action_steps=' + details.action_chunk_steps +
           ' / chunk_size=' + details.model_chunk_size +
@@ -274,7 +297,13 @@
       return;
     }
     var input = A.q('#evalForm [name="async_inference"]');
-    node.textContent = input && input.checked ? '下次启动：按所选 ACT / SmolVLA 模型使用独立进程异步推理' : '下次启动：同步推理（异步未开启）';
+    var select = A.q('#evalForm [name="policy_path"]');
+    var option = select && select.selectedOptions[0];
+    var type = option && option.dataset.policyType;
+    var label = type === 'lingbotvla' ? 'LingBot-VLA' : (type === 'wallx' ? 'Wall-OSS-0.5' : (type === 'smolvla' ? 'SmolVLA' : (type === 'act' ? 'ACT' : '策略')));
+    node.textContent = input && input.checked ?
+      '下次启动：' + label + (type === 'lingbotvla' ? ' 异步重叠推理' : (type === 'wallx' ? ' 异步预取推理' : ' 独立进程异步推理')) :
+      '下次启动：' + label + (type === 'lingbotvla' ? ' 同步分块推理（推理时保持当前位置）' : (type === 'wallx' ? ' 同步分块推理（推理时保持当前位置）' : ' 同步推理'));
   }
   A.onStatus(renderInferenceMode);
   A.q('#evalForm [name="async_inference"]').addEventListener('change', function () { renderInferenceMode(A.status()); });
@@ -300,6 +329,8 @@
       if (repo && !repo.value.trim()) repo.value = evalRepoDefault();
       await loadCkptOptions(A.q('#evalForm [name="policy_path"]'),
         c.eval && c.eval.policy_path);
+      syncFlowControls();
+      renderInferenceMode(A.status());
       A.clearState(A.el("evalForm"));
     } catch (e) {
       A.loadError(A.el("evalForm"), e, loadConfig, { attach: true });
@@ -334,6 +365,13 @@
       if (!A.q('[name="policy_path"]', form).value) {
         throw new Error("请先选择策略检查点：还没有可用检查点，请先训练一次");
       }
+      syncFlowControls();
+      var maxStep = A.el("evalMaxStepDeg");
+      if (maxStep && !maxStep.checkValidity()) {
+        maxStep.closest("details").open = true;
+        maxStep.reportValidity();
+        return;
+      }
       var repoInput = A.q('[name="repo_id"]', form);
       var exists = false;
       try {
@@ -350,7 +388,7 @@
       await A.autosave.flush();
       await A.saveConfig({ eval: selected });
       var started = await A.api.post("/api/eval", { eval: selected });
-      var policyLabel = started.policy_type === 'smolvla' ? 'SmolVLA' : (started.policy_type === 'act' ? 'ACT' : '策略');
+      var policyLabel = started.policy_type === 'smolvla' ? 'SmolVLA' : (started.policy_type === 'wallx' ? 'Wall-OSS-0.5' : (started.policy_type === 'act' ? 'ACT' : '策略'));
       A.ok(started.inference_mode === 'async_policy' ? policyLabel + ' 异步评估任务已启动' :
         (started.inference_mode === 'synchronous' ? '同步评估任务已启动' : '评估任务已启动，执行模式见启动日志'), "#evalAlert");
       A.refreshStatus();
@@ -359,14 +397,14 @@
   A.click("btnEvalStop", function () {
     A.action(async function () {
       await A.stop();
-      A.ok("已请求停止；归零任务会从当前位置慢速收工", "#evalAlert");
+      A.ok("已请求停止；归零任务会从当前位置受控收工", "#evalAlert");
     }, "#evalAlert");
   });
   A.click('btnEvalHomeDisable',function(){A.action(async function(){
     var host=window.parent!==window?window.parent:window;
     if(!host.JOB_CONSOLE||!host.JOB_CONSOLE.finishEvaluation)throw new Error('请刷新控制台加载一键收工功能');
     var result=await host.JOB_CONSOLE.finishEvaluation();
-    if(result)A.ok('已启动慢速收工归零并失能，进度见全局任务日志','#evalAlert');
+    if(result)A.ok('已启动收工归零并失能，进度见全局任务日志','#evalAlert');
   },'#evalAlert');});
 
   await loadConfig();

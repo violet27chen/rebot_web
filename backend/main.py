@@ -91,9 +91,18 @@ from backend.waybill_sources import select_cameras
 from backend.waybill_process import WaybillProcess, ScanBusy, ScanError
 from backend.training import training_mode, prepare_finetune, read_policy
 from backend.training_metrics import numeric_step, parse_metric
-from backend.model_evaluation import prepare_evaluation
-from backend.recording_settings import recording_cameras, recording_options
+from backend.remote_training_metrics_v2 import get_remote_training_metrics
+from backend.episode_descriptions import (
+    BACKUP_DIR, DESCRIPTIONS, MAX_LENGTH as MAX_DESCRIPTION_LENGTH,
+    episode_files, episode_token,
+    apply_descriptions, load_descriptions,
+    prepare_export as prepare_description_export, save_description,
+)
+from model_trainer.lingbot_vla_v2.contract import plan as lingbot_training_plan
+from backend.model_evaluation import prepare_evaluation, prepare_wallx_evaluation
+from backend.recording_settings import episode_tasks, recording_cameras, recording_options
 from backend.recording_progress import RecordingProgress
+from backend.record_hover import ENV_NAME as RECORD_HOVER_ENV, valid_pose as valid_hover_pose
 from backend.raw_frames import frame_packet
 from backend.camera_manager import CameraManager, CameraError, source_key, list_devices, validate_configs
 
@@ -117,6 +126,8 @@ CONFIG_FILE = BACKEND_DIR / "config.json"
 LEROBOT_HOME = Path(os.environ.get(
     "LEROBOT_HOME", str(Path.home() / ".cache" / "huggingface" / "lerobot")))
 OUTPUTS_DIR = ROOT / "outputs"
+LINGBOT_DIAGNOSTICS_DIR = ROOT / "logs" / "lingbot_eval"
+LINGBOT_DIAGNOSTIC_RUN_RE = re.compile(r"^\d{8}_\d{6}_\d+$")
 
 FOLLOWER_TYPE = "seeed_b601_dm_follower"   # Seeed B601-DM
 LEADER_TYPE = "rebot_arm_102_leader"       # 幻尔 Star Arm 102-LD
@@ -243,8 +254,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         {"name": "side", "type": "opencv", "index_or_path": 2, "width": 640,
          "height": 480, "fps": 30, "fourcc": "MJPG", "preview": False},
     ],
+    "record_hover": None,
     "dataset": {"repo_id": "seeed_rebot_b601_dm/test", "num_episodes": 5, "auto_home": True,
-                "single_task": "Grab the black cube", "push_to_hub": False,
+                "single_task": "把最靠近机械臂的快递向左推", "episode_tasks": "", "push_to_hub": False,
                 "episode_time_s": 30, "reset_time_s": 30, "resume": False,
                 "video_resolution": "640x360", "vcodec": "h264", "video_encoding_batch_size": 1,
                 "display_data": True},
@@ -265,12 +277,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
                "img_size": 64, "output_dir": "outputs/train/opencv"},
     "eval": {"policy_path": "outputs/train/act_rebot_test/checkpoints/last/pretrained_model",
              "repo_id": "seeed/eval_test123",
-             "single_task": "Put lego brick into the transparent box",
+             "single_task": "把最靠近机械臂的快递向左推",
              "num_episodes": 1, "episode_time_s": 30, "reset_time_s": 10,
              "continuous_sort": True, "idle_stop_s": 8, "max_sort_time_s": 600,
              "async_inference": True, "async_chunk_size": 0, "async_prefetch_ratio": 0.6,
-             "async_max_age_s": 1.5, "async_wait_timeout_s": 2.0, "async_max_step_deg": 2.0,
+             "async_max_age_s": 1.5, "async_wait_timeout_s": 2.0, "async_max_step_deg": 3.0,
+             "async_execution_steps": 44, "async_lead_arm_steps": 6,
+             "async_lead_wrist_steps": 6, "async_lead_gripper_steps": 6,
              "flow_matching_steps": 0,
+             "pre_pose_hover": True,
              "auto_home": True},
     "viz": {"repo_id": "seeed_rebot_b601_dm/test", "episode_index": 0,
             "display_compressed_images": False},
@@ -652,6 +667,8 @@ class Job:
     inference_mode: Optional[str] = None
     policy_type: Optional[str] = None
     inference_details: Optional[dict] = None
+    camera_preview_dir: Optional[tempfile.TemporaryDirectory] = None
+    camera_preview_paths: dict[str, Path] = field(default_factory=dict)
     finish_lock: threading.Lock = field(default_factory=threading.Lock)
     finished: threading.Event = field(default_factory=threading.Event)
     exit_code: int | None = None
@@ -1681,14 +1698,14 @@ def _record_line(job: Job, line: str) -> None:
 
 def _emit_line(line: str, kind: str, job: Optional[Job] = None) -> None:
     # 训练脚本输出的结构化指标：{"type":"metric","message":...,"step":...,"loss":...}
-    def emit_metric(value, raw_step):
+    def emit_metric(value, raw_step, metric_kind=None):
         explicit = raw_step is not None
         step = numeric_step(raw_step) if explicit else STATE.step_counter + 1
         if not math.isfinite(value):
             return
         STATE.step_counter = max(STATE.step_counter, step)
         unit = ('epoch' if job and job.kind == 'train' and '--epochs' in job.command else 'step') if explicit else 'metric'
-        HUB.loss(step, value, step_unit=unit, kind=kind, job_id=job.job_id if job else None)
+        HUB.loss(step, value, step_unit=unit, kind=metric_kind or kind, job_id=job.job_id if job else None)
     if line.startswith("{"):
         try:
             obj = json.loads(line)
@@ -1699,7 +1716,7 @@ def _emit_line(line: str, kind: str, job: Optional[Job] = None) -> None:
                 HUB.log(str(obj["message"]), "error" if obj["type"] == "error" else "info")
             if obj.get("loss") is not None:
                 try:
-                    emit_metric(float(obj['loss']), obj.get('step'))
+                    emit_metric(float(obj['loss']), obj.get('step'), obj.get('loss_kind'))
                 except (TypeError, ValueError):
                     pass
             return
@@ -1708,7 +1725,7 @@ def _emit_line(line: str, kind: str, job: Optional[Job] = None) -> None:
         try:
             metric = parse_metric(line)
             if metric:
-                emit_metric(metric['value'], metric['step'])
+                emit_metric(metric['value'], metric['step'], metric.get('kind'))
         except (ValueError, TypeError, OverflowError):
             pass
 
@@ -1865,6 +1882,7 @@ def _finish_job_once(job: Job, exit_code: int) -> bool:
         job.awaiting_input = False
         job.awaiting_prompt = ""
         job.progress_stop.set()
+        _release_wallx_preview(job)
         job.finished.set()
         HUB.log(f"[{job.name}] 结束，退出码 {job.exit_code}",
                 "ok" if job.exit_code == 0 else "warn")
@@ -1942,7 +1960,8 @@ def cameras_arg(cameras: list[dict]) -> str:
         fields=['type: rebot_shared','source: '+json.dumps(str(source)),
                 f"width: {camera.get('width',640)}",f"height: {camera.get('height',480)}",f"fps: {camera.get('fps',30)}"]
         if camera.get('_resize_to_config'):fields.append('resize_to_config: true')
-        parts.append(json.dumps(str(camera.get('name') or 'cam'),ensure_ascii=False)+': { '+', '.join(fields)+' }')
+        feature_name = str(camera.get('feature_name') or camera.get('name') or 'cam')
+        parts.append(json.dumps(feature_name, ensure_ascii=False)+': { '+', '.join(fields)+' }')
     return '{ '+', '.join(parts)+' }' if parts else ''
 
 
@@ -1990,6 +2009,28 @@ def eval_flow_matching_steps(settings):
     return int(value)
 
 
+def _wallx_pre_pose_arg(cfg: dict) -> str:
+    """Use saved record_hover marker (converted motor rad -> dataset deg) if available, else 'hover'."""
+    marker = cfg.get("record_hover")
+    if isinstance(marker, dict) and isinstance(marker.get("arms"), list):
+        by_side = {a.get("side"): a.get("positions") for a in marker["arms"] if isinstance(a, dict)}
+        left, right = by_side.get("left"), by_side.get("right")
+        if (isinstance(left, list) and len(left) == 7 and isinstance(right, list) and len(right) == 7):
+            dirs = (-1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -6.0, -1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -6.0)
+            rads = [*left, *right]
+            if all(isinstance(x, (int, float)) and math.isfinite(x) for x in rads):
+                degs = [math.degrees(r) / d for r, d in zip(rads, dirs)]
+                return ",".join(f"{v:.2f}" for v in degs)
+    return "hover"
+
+
+def _int_or(value, default):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def validate_async_eval(settings):
     eval_action_chunk_steps(settings)
     eval_flow_matching_steps(settings)
@@ -2006,6 +2047,8 @@ def validate_async_eval(settings):
     if not path.is_absolute():path=ROOT/path
     try:policy=read_policy(path)
     except ValueError as exc:raise ApiError('异步推理需要有效的本地 ACT / SmolVLA pretrained_model 目录：'+str(exc),400) from exc
+    if policy.get('type') == 'lingbotvla':
+        raise ApiError('所选检查点为 LingBot-VLA 2.0（7B 具身基座大模型），无法直接通过本地 LeRobot 页面运行评估。请使用专用开环评测脚本或通过远程 WebSocket 策略服务器进行测试', 400)
     if policy.get('type') not in ('act', 'smolvla'):raise ApiError('本页异步推理支持 ACT / SmolVLA；当前模型类型不支持',400)
     if policy.get('temporal_ensemble_coeff') is not None:
         raise ApiError('该 ACT 检查点启用了模型内部时序集成，请先关闭本页异步选项',400)
@@ -2042,6 +2085,20 @@ def eval_policy_cameras(cfg: dict, policy_path: str) -> list[dict]:
         return list(cfg.get("cameras") or [])
 
     configured = list(cfg.get("cameras") or [])
+    camera_aliases = {
+        "左": "left", "左腕": "left",
+        "深度": "depth", "深度相机": "depth", "顶部": "depth", "俯视": "depth",
+        "右": "right", "右腕": "right",
+    }
+
+    def camera_key(camera: dict) -> str:
+        value = str(camera.get("feature_name") or camera.get("name") or "").strip().lower()
+        return camera_aliases.get(value, value)
+
+    def expected_key(name: str) -> str:
+        value = name.strip().lower()
+        return camera_aliases.get(value, value)
+
     selected: list[dict] = []
     used: set[int] = set()
     for name in expected:
@@ -2049,13 +2106,18 @@ def eval_policy_cameras(cfg: dict, policy_path: str) -> list[dict]:
         # then prefixes every observation with left_ (including right views).
         bi_prefix = 'left_' if dual_enabled(cfg) and str((cfg.get('dual_arm') or {}).get('robot_type')) == 'bi_seeed_b601_dm_follower' else ''
         source_name = name[len(bi_prefix):] if bi_prefix and name.startswith(bi_prefix) else name
-        matches = [(i, camera) for i, camera in enumerate(configured)
-                   if i not in used and str(camera.get("name") or "") == source_name]
+        match_name = expected_key(source_name)
+        matches = [
+            (i, camera) for i, camera in enumerate(configured)
+            if i not in used and camera_key(camera) == match_name
+        ]
         if not matches and source_name == name and name.startswith(('left_', 'right_')):
             # A single-arm evaluation may still consume a compound checkpoint.
             alias = name.split('_', 1)[1]
-            matches = [(i, camera) for i, camera in enumerate(configured)
-                       if i not in used and str(camera.get('name') or '') == alias]
+            matches = [
+                (i, camera) for i, camera in enumerate(configured)
+                if i not in used and camera_key(camera) == expected_key(alias)
+            ]
         if not matches:
             number = re.fullmatch(r"cam(\d+)", source_name, re.IGNORECASE)
             if number:
@@ -2072,7 +2134,9 @@ def eval_policy_cameras(cfg: dict, policy_path: str) -> list[dict]:
                            if i not in used and source_number(camera) == wanted]
         if len(matches) != 1:
             configured_names = [
-                f"{camera.get('name') or '(未命名)'} [{camera.get('index_or_path', '')}]"
+                f"{camera.get('name') or '(未命名)'}"
+                f"({camera.get('feature_name') or camera.get('name') or '?'})"
+                f" [{camera.get('index_or_path', '')}]"
                 for camera in configured
             ]
             raise ApiError(
@@ -2085,7 +2149,7 @@ def eval_policy_cameras(cfg: dict, policy_path: str) -> list[dict]:
             raise ApiError(f'检查点相机键 {name} 与当前 B601 双臂前缀规则不一致，请使用匹配的机器人模式或数据集重新训练', 400)
         feature=(policy_cfg.get('input_features') or {}).get('observation.images.'+name,{})
         shape=feature.get('shape') or []
-        output={**camera, 'name':source_name}
+        output={**camera, 'name':source_name, 'feature_name':source_name}
         if len(shape)==3 and shape[0]==3 and (camera.get('height'),camera.get('width'))!=tuple(shape[1:]):
             output.update(height=shape[1],width=shape[2],_resize_to_config=True)
         selected.append(output)
@@ -2250,13 +2314,15 @@ def build_command(kind: str, cfg: dict, extra: Optional[dict] = None) -> list[st
     if kind == "teleoperate":
         rate = min([int((cfg.get('teleop') or {}).get('fps') or 30)] +
                    [int(c.get('fps') or 30) for c in cfg.get('cameras',[])])
-        return _lerobot("lerobot-teleoperate") + [f"--fps={rate}"] + robot_base_args(
+        return _py() + [str(BACKEND_DIR / 'safe_teleop.py'), f"--fps={rate}"] + robot_base_args(
             cfg, with_cameras=True, display=bool(cfg["teleop"].get("display_data", True)))
     if kind == "find-cameras":
         return _lerobot("lerobot-find-cameras") + [
             str(e.get("backend") or cfg.get("camera_backend") or "opencv")]
     if kind == "record":
+        _record_hover_marker(cfg)
         record_cfg=dict(cfg)
+        episode_tasks(ds)
         try:
             record_cfg['cameras']=recording_cameras(cfg,LEROBOT_HOME)
             codec, record_fps = recording_options(cfg,LEROBOT_HOME)
@@ -2285,7 +2351,16 @@ def build_command(kind: str, cfg: dict, extra: Optional[dict] = None) -> list[st
             f"--episode-index={e.get('episode_index', vz['episode_index'])}",
             f"--display-compressed-images={_fmt(vz.get('display_compressed_images', False))}"]
     if kind == "replay":
-        return _lerobot("lerobot-replay") + robot_base_args(
+        speed_args = ["--normal-speed"] if e.get("half_speed") is False else []
+        try:
+            lead_frames = int(e.get("lead_frames") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ApiError("前移帧数必须为整数", 400) from exc
+        if not 0 <= lead_frames <= 30:
+            raise ApiError("前移帧数范围 0~30", 400)
+        if lead_frames:
+            speed_args += [f"--lead-frames={lead_frames}"]
+        return _py() + ["-u", str(BACKEND_DIR / "replay_entry.py"), *speed_args] + robot_base_args(
             cfg, with_teleop=False) + [f"--dataset.repo_id={e.get('repo_id') or rp['repo_id']}",
                                        f"--dataset.episode={e.get('episode', rp['episode'])}"]
     if kind == "train":
@@ -2348,6 +2423,124 @@ def build_command(kind: str, cfg: dict, extra: Optional[dict] = None) -> list[st
         return _lerobot("lerobot-train") + [
             f"--config_path={e.get('config_path') or tr.get('resume_config')}", "--resume=true"]
     if kind == "eval":
+        pol_path = Path(str(ev.get('policy_path') or '')).expanduser()
+        if not pol_path.is_absolute():
+            pol_path = ROOT / pol_path
+        if (pol_path / 'config.json').is_file():
+            try:
+                pol_cfg = read_policy(pol_path)
+                if pol_cfg.get('type') == 'wallx':
+                    configured = list(cfg.get('cameras') or [])
+
+                    def camera_source(predicate, label):
+                        for camera in configured:
+                            names = {
+                                str(camera.get(field) or '').strip().lower()
+                                for field in ('feature_name', 'name')
+                            }
+                            if any(name and predicate(name) for name in names):
+                                return str(camera.get('index_or_path'))
+                        available = ', '.join(
+                            str(camera.get('feature_name') or camera.get('name') or '?')
+                            for camera in configured
+                        ) or '无'
+                        raise ApiError(
+                            f'Wall-X 真机评估缺少{label}相机配置（当前相机：{available}）',
+                            400,
+                        )
+
+                    front = camera_source(
+                        lambda name: name in (
+                            '深度相机', '顶部', 'top', 'front', 'face_view',
+                            'depth', 'left_depth',
+                        ) or '深度' in name or '顶部' in name,
+                        '顶部',
+                    )
+                    left = camera_source(
+                        lambda name: name in (
+                            '左', '左腕', 'left', 'left_wrist_view', 'left_left',
+                        )
+                        or ('左' in name and '深度' not in name),
+                        '左腕',
+                    )
+                    right = camera_source(
+                        lambda name: name in (
+                            '右', '右腕', 'right', 'right_wrist_view', 'left_right',
+                        )
+                        or ('右' in name and '深度' not in name),
+                        '右腕',
+                    )
+                    ports = dual_ports(cfg)
+                    command = _py() + [
+                        str(BACKEND_DIR / 'wallx_eval_entry.py'),
+                        '--checkpoint', str(pol_path),
+                        '--task', str(ev.get('single_task') or '把最靠近机械臂的快递向左推'),
+                        '--left-port', ports.get('left_follower', '/dev/ttyACM0'),
+                        '--right-port', ports.get('right_follower', '/dev/ttyACM1'),
+                        '--front-camera', front,
+                        '--left-camera', left,
+                        '--right-camera', right,
+                        '--num-episodes', str(int(ev.get('num_episodes') or 1)),
+                        '--episode-time-s', str(float(ev.get('episode_time_s') or 30)),
+                        '--control-hz', str(float(ev.get('async_control_hz') or 30)),
+                        '--camera-hz', '10',
+                        '--camera-max-age-s', str(float(ev.get('async_max_age_s') or 1.5)),
+                        '--max-step-deg', str(float(ev.get('async_max_step_deg') or 3.0)),
+                        '--max-lead-deg', str(float(ev.get('async_max_lead_deg') or 26.0)),
+                        '--max-jump-deg', '30',
+                        '--execution-steps', str(_int_or(ev.get('async_execution_steps'), 44)),
+                        '--lead-arm-steps', str(_int_or(ev.get('async_lead_arm_steps'), 6)),
+                        '--lead-wrist-steps', str(_int_or(ev.get('async_lead_wrist_steps'), 6)),
+                        '--lead-gripper-steps', str(_int_or(ev.get('async_lead_gripper_steps'), 6)),
+                        '--invert-action-dims', '',
+                        '--execute',
+                    ]
+                    if not bool(ev.get('async_inference', True)):
+                        command.append('--sync')
+                    if bool(ev.get('pre_pose_hover', False)):
+                        command.append(f"--pre-pose={_wallx_pre_pose_arg(cfg)}")
+                    return command
+                if pol_cfg.get('type') == 'lingbotvla':
+                    # LingBot-VLA 2.0 走 Eye-to-Hand 超高频闭环入口：一次推理盲执行的开环已废弃，
+                    # 这里把异步闭环调优参数（提前补充比例 / 单帧限幅 / 相机过期阈值）以及持续分拣模式透传下去。
+                    continuous = bool(ev.get("continuous_sort", False))
+                    if continuous:
+                        num_ep = 1
+                        ep_time = max(30, int(ev.get("max_sort_time_s") or 600))
+                    else:
+                        num_ep = int(ev.get("num_episodes") or 1)
+                        ep_time = int(ev.get("episode_time_s") or 30)
+                    chunk_steps = int(ev.get("action_chunk_steps") or ev.get("async_chunk_size") or 50)
+                    task_str = str(ev.get("single_task") or "快递分拣")
+                    command = _py() + [
+                        str(BACKEND_DIR / "lingbot_eval_entry.py"),
+                        f"--policy_path={ev.get('policy_path')}",
+                        f"--task={task_str}",
+                        f"--num_episodes={num_ep}",
+                        f"--episode_time_s={ep_time}",
+                        f"--action_steps={chunk_steps}",
+                        f"--prefetch_ratio={float(ev.get('async_prefetch_ratio') or 0.6)}",
+                        f"--max_step_deg={float(ev.get('async_max_step_deg') or 2.0)}",
+                        f"--camera_max_age_s={float(ev.get('async_max_age_s') or 1.5)}",
+                        f"--lead-arm-steps={_int_or(ev.get('async_lead_arm_steps'), 6)}",
+                        f"--lead-wrist-steps={_int_or(ev.get('async_lead_wrist_steps'), 6)}",
+                        f"--lead-gripper-steps={_int_or(ev.get('async_lead_gripper_steps'), 6)}",
+                    ]
+                    if continuous:
+                        idle_s = ev.get("idle_stop_s")
+                        idle_val = 8.0 if idle_s is None or idle_s == "" else max(0.0, float(idle_s))
+                        command.append("--continuous_sort")
+                        command.append(f"--idle_stop_s={idle_val}")
+                    control_hz = ev.get('async_control_hz')
+                    if control_hz:
+                        command.append(f"--control_hz={float(control_hz)}")
+                    if not bool(ev.get("async_inference", True)):
+                        command.append("--synchronous_inference")
+                    if bool(ev.get("pre_pose_hover", False)):
+                        command.append(f"--pre-pose={_wallx_pre_pose_arg(cfg)}")
+                    return command
+            except ValueError as exc:
+                raise ApiError(f'无法读取评估模型配置：{exc}', 400) from exc
         action_steps = eval_action_chunk_steps(ev)
         flow_steps = eval_flow_matching_steps(ev)
         asynchronous = bool(ev.get('async_inference', True))
@@ -2730,6 +2923,42 @@ def _guard(kind: str) -> None:
     require_env()
 
 
+def _reserve_wallx_preview(job: Job, env: dict) -> None:
+    options = {
+        '--front-camera': 'face_view',
+        '--left-camera': 'left_wrist_view',
+        '--right-camera': 'right_wrist_view',
+    }
+    job.camera_preview_dir = tempfile.TemporaryDirectory(prefix="rebot-wallx-preview-")
+    directory = Path(job.camera_preview_dir.name)
+    for option, camera in options.items():
+        source = job.command[job.command.index(option) + 1]
+        path = directory / f"{camera}.jpg"
+        job.camera_preview_paths[source_key(source)] = path
+        try:
+            _, _, jpeg = CAMERAS.snapshot(source, start_capture=False)
+        except CameraError:
+            continue
+        if jpeg:
+            path.write_bytes(jpeg)
+    CAMERAS.close_all(exclusive=True)
+    env['REBOT_WALLX_PREVIEW_DIR'] = str(directory)
+
+
+def _release_wallx_preview(job: Job) -> None:
+    if job.camera_preview_dir is None:
+        return
+    try:
+        CAMERAS.close_all(exclusive=False)
+    except CameraError as exc:
+        HUB.log(f"[camera] 恢复 Wall-X 评估后的预览失败：{exc}", "warn")
+    try:
+        job.camera_preview_dir.cleanup()
+    except OSError as exc:
+        HUB.log(f"[camera] 清理 Wall-X 预览缓存失败：{exc}", "warn")
+    job.camera_preview_dir = None
+
+
 def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
            stdin_data: Optional[str] = None, env_extra: Optional[dict] = None,
            config_snapshot: Optional[dict] = None) -> dict:
@@ -2762,7 +2991,8 @@ def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
             cfg_now = config_snapshot if config_snapshot is not None else load_config()
             env_extra['REBOT_CAMERA_BROKER_URL'] = os.environ.get('REBOT_CAMERA_BROKER_URL', f'http://127.0.0.1:{PORT}')
             env_extra.update(TELEMETRY.environment(monitor_ports(cfg_now)))
-            env_extra['PYTHONPATH'] = str(BACKEND_DIR)+os.pathsep+os.environ.get('PYTHONPATH','')
+            env_extra['PYTHONPATH'] = str(BACKEND_DIR) + os.pathsep + "/media/legion/Data/lingbot-vla-v2" + os.pathsep + os.environ.get('PYTHONPATH', '')
+            env_extra['QWEN3VL_PATH'] = '/media/legion/Data/rebot_models/qwen3_vl_base'
             if kind == 'eval':
                 ev_cfg = cfg_now.get('eval') or {}
                 env_extra['REBOT_ASYNC_ACT'] = '1' if bool(ev_cfg.get('async_inference', True)) else '0'
@@ -2774,6 +3004,18 @@ def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
                 env_extra['REBOT_CONTINUOUS_SORT'] = '1' if bool(ev_cfg.get('continuous_sort', False)) else '0'
                 idle_s = ev_cfg.get('idle_stop_s')
                 env_extra['REBOT_IDLE_STOP_S'] = str(8 if idle_s in (None, '') else max(0, float(idle_s)))
+            elif kind == 'record':
+                tasks = episode_tasks(cfg_now.get('dataset') or {})
+                if tasks:
+                    env_extra['REBOT_RECORD_TASKS'] = json.dumps(tasks, ensure_ascii=False)
+                marker = _record_hover_marker(cfg_now)
+                env_extra[RECORD_HOVER_ENV] = json.dumps(marker) if marker else ''
+                ds_now = cfg_now.get('dataset') or {}
+                try:
+                    hover_wait = max(0.0, min(60.0, float(ds_now.get('hover_wait_s', 5))))
+                except (TypeError, ValueError):
+                    hover_wait = 5.0
+                env_extra['REBOT_RECORD_HOVER_WAIT_S'] = str(hover_wait)
         job = Job(name=name, kind=kind, command=cmd, display=shown, stdin_data=stdin_data)
         job.inference_mode = ('async_policy' if (env_extra or {}).get('REBOT_ASYNC_ACT') == '1' else 'synchronous') if kind == 'eval' else None
         if kind == 'eval':
@@ -2782,24 +3024,47 @@ def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
                 path = ROOT / path
             try:
                 job.policy_type = read_policy(path).get('type')
+                if job.policy_type == 'wallx':
+                    job.inference_mode = 'async_policy'
+                    job.inference_details = {
+                        'policy_type': 'wallx',
+                        'action_chunk_steps': 32,
+                        'model_chunk_size': 32,
+                    }
+                    env_extra['PYTHONPATH'] = (
+                        '/media/legion/Data/rebot_models/wallx_eval_deps'
+                        + os.pathsep + env_extra.get('PYTHONPATH', '')
+                    )
+                    env_extra['WALLX_VISION_ATTN_IMPLEMENTATION'] = 'flash_attention_2'
             except ValueError:
                 pass
         if job.inference_mode is not None:
-            label = 'SmolVLA' if job.policy_type == 'smolvla' else ('ACT' if job.policy_type == 'act' else '策略')
+            label = ('LingBot-VLA 2.0 (RTX 5090 具身大模型)' if job.policy_type == 'lingbotvla'
+                     else 'Wall-OSS-0.5' if job.policy_type == 'wallx'
+                     else 'SmolVLA' if job.policy_type == 'smolvla'
+                     else 'ACT' if job.policy_type == 'act' else '策略')
             HUB.log('[策略评估] 本次执行模式：' + (label + ' 独立进程异步推理' if job.inference_mode == 'async_policy' else label + ' 同步推理（异步未开启）'), 'info')
         if kind == 'record':
-            job.recording = RecordingProgress.from_command(cmd)
+            job.recording = RecordingProgress.from_command(cmd, hover=bool((env_extra or {}).get(RECORD_HOVER_ENV)))
         job.step_label = name
         if kind in ('record', 'eval'):
             env_extra = dict(env_extra or {}, REBOT_WEB_RECORD_CONTROL='1')
         try:
+            if job.policy_type == 'wallx':
+                _reserve_wallx_preview(job, env_extra)
             job.proc = _popen(cmd, stdin_data, env_extra)
+        except CameraError as exc:
+            _release_wallx_preview(job)
+            HUB.state(running=False, job=None)
+            raise ApiError(f'无法释放网页相机供 Wall-X 真机评估使用：{exc}', 409) from exc
         except FileNotFoundError:
+            _release_wallx_preview(job)
             STATE.job = None
             STATE.stop_event.set()
             HUB.state(running=False, job=None)
             raise ApiError(f"找不到可执行程序：{cmd[0]}。请确认已选对 conda 环境并安装 LeRobot", 500)
         except Exception as exc:  # noqa: BLE001
+            _release_wallx_preview(job)
             STATE.job = None
             STATE.stop_event.set()
             HUB.state(running=False, job=None)
@@ -2846,7 +3111,24 @@ def start_job(kind: str, name: str, cfg: dict, extra: Optional[dict] = None) -> 
         cfg = copy.deepcopy(cfg)
         cmd = build_command(kind, cfg, extra)
         env_extra = _policy_job_env(kind, cfg)
-    return _spawn(kind, name, cmd, env_extra=env_extra, config_snapshot=cfg)
+        return _spawn(kind, name, cmd, env_extra=env_extra, config_snapshot=cfg)
+
+
+def _normalized_train_output(candidate: Path, job_name: str, mode: str) -> Path:
+    """Keep every LeRobot run under the directory scanned by the Web UI."""
+    canonical_root = (OUTPUTS_DIR / 'train').resolve()
+    output = candidate.expanduser()
+    if not output.is_absolute():
+        output = ROOT / output
+    resolved = output.resolve(strict=False)
+    safe_job = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("._-") or "model"
+    if resolved == canonical_root or not resolved.is_relative_to(canonical_root):
+        output = canonical_root / safe_job
+        resolved = output.resolve(strict=False)
+    if resolved.exists():
+        suffix = "_finetune_" if mode == "finetune" else "_run_"
+        output = output.with_name(output.name + suffix + str(time.time_ns()))
+    return output
 
 
 def start_train(backend: str, params: dict) -> dict:
@@ -2863,14 +3145,19 @@ def start_train(backend: str, params: dict) -> dict:
             mode = training_mode(candidate)
             if mode == 'finetune':
                 params['base_model'] = prepare_finetune(candidate, ROOT, LEROBOT_HOME)[0]
-                output = Path(str(candidate.get('output_dir') or f'outputs/train/{params["job_name"]}')).expanduser()
-                if not output.is_absolute():
-                    output = ROOT / output
-                if output.exists():
-                    # A new optimizer/run must never write into an old run.
-                    output = output.with_name(output.name + '_finetune_' + str(time.time_ns()))
-                params['output_dir'] = str(output)
             params['training_mode'] = mode
+            requested_output = Path(
+                str(candidate.get('output_dir') or f'outputs/train/{params["job_name"]}')
+            ).expanduser()
+            output = _normalized_train_output(
+                requested_output, str(params["job_name"]), mode
+            )
+            if output.resolve(strict=False) != requested_output.resolve(strict=False):
+                HUB.log(
+                    f"[train] 输出目录已规范化到网页可扫描位置：{output}",
+                    "warn",
+                )
+            params['output_dir'] = str(output)
         except ValueError as exc:
             raise ApiError(str(exc), 400) from exc
         patch = {"train": dict(params, backend=backend)}
@@ -3077,7 +3364,7 @@ def stop_all(force: bool = False) -> dict:
                 _terminate(job.proc,graceful=True)
                 if job.proc and job.proc.poll() is not None:_finish_job_once(job,job.proc.returncode)
             threading.Thread(target=cleanup,daemon=True,name='slow-stop-'+job.kind).start()
-            HUB.log('[停止] 已请求结束动作；如任务需要归零，将从实测当前位置慢速收工，请等待进度完成','warn')
+            HUB.log('[停止] 已请求结束动作；如任务需要归零，将从实测当前位置受控收工，请等待进度完成','warn')
             publish_progress(job,'stopping')
             return ok(stopped=stopped,stopping=True)
     # Explicit forced release remains immediate and never starts a home motion.
@@ -3214,22 +3501,36 @@ def list_checkpoints() -> list[dict]:
             if (ROOT / rel / 'config.json').is_file():
                 try:
                     policy = read_policy(ROOT / rel)
-                    item.update(policy_type=policy['type'], can_finetune=(ROOT / rel / 'model.safetensors').is_file())
+                    policy_type = policy['type']
+                    has_weights = (
+                        (ROOT / rel / 'model.safetensors').is_file()
+                        or (ROOT / rel / 'model.safetensors.index.json').is_file()
+                    )
+                    item.update(
+                        policy_type=policy_type,
+                        can_finetune=has_weights and policy_type not in ('wallx', 'lingbotvla'),
+                        can_offline_eval=has_weights and policy_type in ('act', 'wallx'),
+                        can_robot_eval=has_weights and policy_type in ('act', 'smolvla', 'lingbotvla', 'wallx'),
+                    )
                 except ValueError:
-                    item.update(can_finetune=False)
+                    item.update(can_finetune=False, can_offline_eval=False, can_robot_eval=False)
+            else:
+                item.update(can_finetune=False, can_offline_eval=False, can_robot_eval=False)
             out.append(item)
     try:
         if OUTPUTS_DIR.exists():
-            for d in sorted(OUTPUTS_DIR.rglob("pretrained_model")):
-                if d.is_dir():
+            for root, dirs, files in os.walk(OUTPUTS_DIR, followlinks=True):
+                r_path = Path(root)
+                if {'config.json', 'config.yml', 'model.safetensors'}.issubset(files):
+                    _add(str(r_path.relative_to(ROOT)))
+                if "pretrained_model" in dirs:
+                    d = r_path / "pretrained_model"
                     cfg = d / "train_config.json"
                     _add(str(d.relative_to(ROOT)), str(cfg.relative_to(ROOT)) if cfg.exists() else "")
-            for p in sorted(OUTPUTS_DIR.rglob("*.xml")):
-                _add(str(p.relative_to(ROOT)))
-            # Trained best.pt first, then other .pt under outputs/
-            pts = sorted(OUTPUTS_DIR.rglob("*.pt"), key=lambda x: (0 if x.name == "best.pt" else 1, str(x)))
-            for p in pts:
-                _add(str(p.relative_to(ROOT)))
+                for f in sorted(files, key=lambda x: (0 if x == "best.pt" else 1, x)):
+                    if f.endswith(".xml") or f.endswith(".pt"):
+                        p = r_path / f
+                        _add(str(p.relative_to(ROOT)))
         # Ultralytics 旧版本/旧路径会把权重写到 runs/detect/...，也一起列出来
         runs = ROOT / "runs"
         if runs.is_dir():
@@ -3238,6 +3539,9 @@ def list_checkpoints() -> list[dict]:
         # 项目 models/ 目录与根目录下的本地 .pt 权重
         models_dir = ROOT / "models"
         if models_dir.is_dir():
+            for p in sorted(models_dir.iterdir(), key=lambda item: item.name):
+                if p.is_dir() and (p / 'config.json').is_file():
+                    _add(str(p.relative_to(ROOT)))
             for p in sorted(models_dir.glob("*.pt")):
                 _add(str(p.relative_to(ROOT)))
         for p in sorted(ROOT.glob("*.pt")):
@@ -4539,7 +4843,13 @@ async def api_camera_raw(device: str = '0', width: Optional[int] = None, height:
 
 
 @app.get("/api/camera/snapshot")
-def api_camera_snapshot(index: int = 0, device: Optional[str] = None):
+def api_camera_snapshot(index: int = 0, device: Optional[str] = None, name: Optional[str] = None):
+    if name:
+        cfg = load_config()
+        for c in cfg.get("cameras", []):
+            if c.get("name") == name:
+                device = str(c.get("index_or_path"))
+                break
     cap = camera_probe(device if device is not None else index)
     try:
         return Response(cap.jpeg(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -4594,26 +4904,80 @@ def api_orbbec_udev(payload: Optional[dict] = Body(default=None)):
 
 @app.get("/api/camera/stream")
 async def api_camera_stream(index: int = 0, device: Optional[str] = None):
-    cap = camera_probe(device if device is not None else index)
+    source = device if device is not None else index
     try:
-        first = await asyncio.to_thread(cap.jpeg)
-    except BaseException as exc:
-        cap.release()
-        if isinstance(exc, CameraError):
-            raise ApiError(str(exc), 503)
-        raise
+        key = source_key(source)
+    except CameraError as exc:
+        raise ApiError(str(exc), 503) from exc
+
+    def relay_path():
+        with STATE.lock:
+            job = STATE.job
+            return job.camera_preview_paths.get(key) if job and not job.finished.is_set() else None
+
+    cap = None
+    first = None
+    if DEVICES_RELEASED:
+        raise ApiError("设备已全部断开，请先恢复监视或重新连接设备", 409)
+    if relay_path() is None:
+        try:
+            cap = camera_probe(source)
+            first = await asyncio.to_thread(cap.jpeg)
+        except BaseException as exc:
+            if cap is not None:
+                cap.release()
+                cap = None
+            if not isinstance(exc, (ApiError, CameraError)) or relay_path() is None:
+                if isinstance(exc, CameraError):
+                    raise ApiError(str(exc), 503) from exc
+                raise
 
     async def gen():
+        nonlocal cap
+        last = first
+        used_relay = cap is None
         try:
-            jpeg = first
-            while True:
-                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n")
-                jpeg = await asyncio.to_thread(cap.jpeg, True)
-        except CameraError as exc:
-            if cap.session.error or not cap.session.stop.is_set():
-                HUB.log(f"[camera] {exc}", "warn")
+            if last is not None:
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + last + b"\r\n"
+            while not DEVICES_RELEASED:
+                path = relay_path()
+                if path is not None:
+                    used_relay = True
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                    try:
+                        jpeg = await asyncio.to_thread(path.read_bytes)
+                    except OSError:
+                        jpeg = last
+                    if jpeg and jpeg != last:
+                        last = jpeg
+                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                    await asyncio.sleep(0.10)
+                    continue
+                try:
+                    if cap is None:
+                        cap = camera_probe(source)
+                        jpeg = await asyncio.to_thread(cap.jpeg)
+                    else:
+                        jpeg = await asyncio.to_thread(cap.jpeg, True)
+                except (CameraError, ApiError) as exc:
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                    if relay_path() is not None:
+                        continue
+                    if not used_relay:
+                        HUB.log(f"[camera] {exc}", "warn")
+                        break
+                    await asyncio.sleep(0.5)
+                    continue
+                used_relay = False
+                last = jpeg
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
 
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
                              headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"})
@@ -4625,9 +4989,72 @@ def api_datasets():
     return {"datasets": list_datasets(), "root": str(LEROBOT_HOME)}
 
 
+def _record_hover_bindings(cfg):
+    if dual_enabled(cfg):
+        if cfg["dual_arm"].get("robot_type") != "bi_seeed_b601_dm_follower":
+            raise ApiError("悬停位支持 B601-DM 单臂和双臂", 400)
+        sides = ((side, dual_side(cfg, side)) for side in DUAL_SIDES)
+    else:
+        follower = cfg["follower"]
+        sides = [("left", {"follower_port": follower["port"], "follower_type": follower["type"],
+                           "can_adapter": follower.get("can_adapter")})]
+    bindings = {}
+    for side, arm in sides:
+        port = str(arm.get("follower_port") or "").strip()
+        if not port or arm["follower_type"] != FOLLOWER_TYPE or arm["can_adapter"] != "damiao":
+            raise ApiError("请配置 B601-DM 从臂和达妙串口后标记悬停位", 400)
+        bindings[side] = os.path.realpath(port)
+    if len(set(bindings.values())) != len(bindings):
+        raise ApiError("左右从臂须使用不同的串口", 400)
+    return bindings
+
+
+def _record_hover_marker(cfg):
+    marker = cfg.get("record_hover")
+    if marker is None:
+        return None
+    bindings = _record_hover_bindings(cfg)
+    arms = marker.get("arms") if isinstance(marker, dict) else None
+    if not isinstance(arms, list) or len(arms) != len(bindings) or any(
+        not isinstance(arm, dict) or not valid_hover_pose(arm.get("positions")) for arm in arms
+    ) or [(arm.get("side"), arm.get("port")) for arm in arms] != list(bindings.items()):
+        raise ApiError("悬停位与当前从臂配置不匹配，请重新标记或清除", 409)
+    return marker
+
+
+@app.post("/api/record/hover")
+def api_record_hover(payload: Optional[dict] = Body(default=None)):
+    clear = (payload or {}).get("clear") is True
+    with STATE.lock:
+        if STATE.running() and (clear or STATE.job.kind != "teleoperate"):
+            raise ApiError("请先结束当前任务，再修改悬停位", 409)
+        if clear:
+            save_config({"record_hover": None})
+            return ok(marker=None)
+        if DEVICES_RELEASED:
+            raise ApiError("请先恢复设备连接", 409)
+        cfg = load_config()
+        bindings = _record_hover_bindings(cfg)
+        snapshot = TELEMETRY.snapshot()
+        arms = []
+        for side, port in bindings.items():
+            feedback = snapshot["arms"].get(side) or {}
+            joints = feedback.get("joints")
+            positions = [*joints, feedback.get("gripper")] if isinstance(joints, list) else None
+            if (snapshot["paused"] or feedback.get("port") != port or
+                    abs(snapshot["time"] - feedback.get("timestamp", 0)) > 0.5 or
+                    not valid_hover_pose(positions)):
+                raise ApiError("未收到全部从臂的实时关节反馈，请确认已连接设备后重试", 409)
+            arms.append({"side": side, "port": port, "positions": positions})
+        marker = {"arms": arms, "saved_at": snapshot["time"]}
+        save_config({"record_hover": marker})
+        return ok(marker=marker)
+
+
 @app.post("/api/record/start")
 def api_record_start():
     cfg = load_config()
+    _record_hover_marker(cfg)
     # 开始前按所选分辨率同时打开全部相机试读一帧，带宽不足时直接给出明确原因，而不是等任务超时
     leases, problems = [], []
     try:
@@ -4756,24 +5183,26 @@ def _dataset_view_root(repo_id: str) -> Path:
 def api_dataset_view_episodes(repo_id: str):
     root = _dataset_view_root(repo_id)
     info = json.loads((root / "meta" / "info.json").read_text("utf-8"))
-    import pandas as pd  # 延迟导入，避免拖慢启动
+    import pyarrow.parquet as pq
 
-    meta_files = sorted((root / "meta" / "episodes").glob("chunk-*/*.parquet"))
+    meta_files = episode_files(root)
     if not meta_files:
         raise ApiError("数据集缺少 episodes 元数据（不是 LeRobot v3 格式？）", 400)
-    ep = pd.concat([pd.read_parquet(f) for f in meta_files])
+    rows = [row for path in meta_files for row in pq.read_table(path).to_pylist()]
+    descriptions = load_descriptions(root)
     cameras = [k for k in (info.get("features") or {}) if k.startswith("observation.images.")]
     episodes = []
-    for _, row in ep.iterrows():
-        tasks = row.get("tasks")
-        if hasattr(tasks, "tolist"):
-            tasks = [str(x) for x in tasks.tolist()]
-        elif isinstance(tasks, (list, tuple)):
-            tasks = [str(x) for x in tasks]
-        else:
-            tasks = [str(tasks)]
-        item = {"episode_index": int(row["episode_index"]),
-                "length": int(row["length"]), "tasks": tasks, "cameras": {}}
+    for row in sorted(rows, key=lambda row: row["episode_index"]):
+        tasks = row.get("tasks") or []
+        if isinstance(tasks, str):
+            tasks = [tasks]
+        token = episode_token(row)
+        edit = descriptions.get(str(row["episode_index"]))
+        edited = bool(edit and edit["token"] == token)
+        item = {"episode_index": int(row["episode_index"]), "length": int(row["length"]),
+                "tasks": [edit["description"]] if edited else tasks, "cameras": {},
+                "description_token": token, "description_edited": edited,
+                "description_stale": bool(edit and not edited)}
         for cam in cameras:
             pre = f"videos/{cam}/"
             try:
@@ -4787,6 +5216,50 @@ def api_dataset_view_episodes(repo_id: str):
         episodes.append(item)
     return {"ok": True, "repo_id": repo_id, "fps": float(info.get("fps") or 30),
             "cameras": cameras, "episodes": episodes}
+
+
+@app.post("/api/dataset/view/episode-description")
+def api_dataset_episode_description(payload: dict = Body(...)):
+    root = _dataset_view_root(payload.get("repo_id", ""))
+    episode = payload.get("episode")
+    if type(episode) is not int or episode < 0:
+        raise ApiError("回合编号无效", 400)
+    description = payload.get("description")
+    if not isinstance(description, str) or not description.strip() or len(description.strip()) > MAX_DESCRIPTION_LENGTH:
+        raise ApiError(f"请填写 1–{MAX_DESCRIPTION_LENGTH} 字的回合描述", 400)
+    description = description.strip()
+    try:
+        save_description(root, episode, payload.get("token"), description)
+    except LookupError as exc:
+        raise ApiError(str(exc), 404) from exc
+    except ValueError as exc:
+        raise ApiError(str(exc), 409) from exc
+    except OSError as exc:
+        raise ApiError("回合描述保存失败，请检查数据集目录权限及空间", 500) from exc
+    return ok(description=description)
+
+
+@app.post("/api/dataset/view/apply-descriptions")
+def api_dataset_apply_descriptions(payload: dict = Body(...)):
+    """Apply all saved episode descriptions to the source dataset."""
+    root = _dataset_view_root(payload.get("repo_id", ""))
+    if not bool(payload.get("confirm")):
+        raise ApiError("将描述写入数据集需要二次确认", 400)
+    with STATE.lock:
+        if STATE.running():
+            raise ApiError("已有任务运行中，请等待任务结束后再修改数据集文本", 409)
+        try:
+            result = apply_descriptions(root)
+        except ValueError as exc:
+            raise ApiError(str(exc), 409) from exc
+        except OSError as exc:
+            raise ApiError(f"应用任务描述失败，原数据已保留：{exc}", 500) from exc
+    HUB.log(
+        f"[dataset] 已将 {result['applied']} 集任务描述写入 {payload.get('repo_id')}"
+        + (f"，备份：{result['backup']}" if result["backup"] else ""),
+        "ok",
+    )
+    return ok(repo_id=payload.get("repo_id"), **result)
 
 
 @app.get("/api/dataset/view/episode")
@@ -4984,6 +5457,30 @@ def api_dataset_inspect(path: str):
             "frames": j.get("total_frames"), "cameras": cams}
 
 
+@app.post("/api/dataset/view/trim-episode")
+def api_dataset_view_trim_episode(payload: Optional[dict] = Body(default=None)):
+    """无损剪辑指定回合的起止帧（仅改 parquet 与视频时间戳，不重编码 MP4，自动备份）。"""
+    e = payload or {}
+    repo = str(e.get("repo_id") or "").strip()
+    if not e.get("confirm"):
+        raise ApiError("剪辑剧集需要确认", 400)
+    try:
+        ep = int(e.get("episode"))
+        start_frame = int(e.get("start_frame"))
+        end_frame = int(e.get("end_frame"))
+    except (TypeError, ValueError) as exc:
+        raise ApiError("回合号与起止帧必须为整数", 400) from exc
+    root = _dataset_view_root(repo)
+    from backend.episode_trim import trim_episode
+    try:
+        with _VIEW_LOCK:
+            return trim_episode(root, ep, start_frame, end_frame)
+    except ValueError as exc:
+        raise ApiError(str(exc), 400) from exc
+    except Exception as exc:
+        raise ApiError(f"剪辑失败：{exc}", 500) from exc
+
+
 @app.post("/api/dataset/delete-episode")
 def api_dataset_delete_episode(payload: Optional[dict] = Body(default=None)):
     e = payload or {}
@@ -5064,7 +5561,10 @@ def api_export_dataset(repo_id: str = "", mode: str = "all", repo_ids: str = "")
         files = [f for f in sorted(src_root.rglob("*")) if f.is_file()]
         for f in files:
             rel = f.relative_to(t)
-            all_entries.append((f, f"{safe_name}/{rel.as_posix()}"))
+            if (rel != DESCRIPTIONS and
+                    BACKUP_DIR not in rel.parents and
+                    not f.name.startswith(".rebot-descriptions-")):
+                all_entries.append((t, rel, f"{safe_name}/{rel.as_posix()}"))
     if not all_entries:
         raise ApiError("所选数据集内没有可导出的文件（或没有已编码视频）", 404)
     suffix = "_videos.zip" if only_videos else "_full.zip"
@@ -5078,9 +5578,18 @@ def api_export_dataset(repo_id: str = "", mode: str = "all", repo_ids: str = "")
     fd, tmp_zip = tempfile.mkstemp(prefix=zip_prefix, suffix=".zip")
     os.close(fd)
     try:
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
-            for f, arcname in all_entries:
-                zf.write(f, arcname=arcname)
+        with tempfile.TemporaryDirectory(prefix="rebot_dataset_export_") as staging:
+            replacements = {}
+            if not only_videos:
+                for index, (_, root) in enumerate(targets):
+                    replacements[root] = prepare_description_export(
+                        root, Path(staging) / str(index), load_descriptions(root))
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+                for root, rel, arcname in all_entries:
+                    zf.write(replacements.get(root, {}).get(rel, root / rel), arcname=arcname)
+    except ValueError as exc:
+        Path(tmp_zip).unlink(missing_ok=True)
+        raise ApiError(f"打包导出失败：{exc}", 409) from exc
     except Exception as exc:
         Path(tmp_zip).unlink(missing_ok=True)
         raise ApiError(f"打包导出失败：{_brief(exc)}", 500)
@@ -5140,6 +5649,44 @@ def api_delete_dataset(repo_id: str, confirm: bool = False):
 
 
 # ---- 训练（可插拔引擎）/ 评估 / 异步推理 ----
+@app.get('/api/train/remote-metrics')
+def api_train_remote_metrics(force: int = 0):
+    return get_remote_training_metrics(force=bool(force))
+
+
+@app.get('/api/train/lingbot-vla-v2')
+def api_lingbot_training_defaults():
+    return lingbot_training_plan()
+
+
+@app.post('/api/train/lingbot-vla-v2/prepare')
+def api_lingbot_training_prepare(payload: Optional[dict] = Body(default=None)):
+    # Only builds a remote plan. Never enters start_train/_spawn or installs ML packages.
+    try:
+        return lingbot_training_plan(payload if payload is not None else load_config().get('lingbot_vla_v2'))
+    except ValueError as exc:
+        raise ApiError(str(exc), 400) from exc
+
+
+@app.get('/api/train/lingbot-vla-v2/bundle')
+def api_lingbot_training_bundle():
+    try:
+        prepared = lingbot_training_plan(load_config().get('lingbot_vla_v2'))
+    except ValueError as exc:
+        raise ApiError(str(exc), 400) from exc
+    folder = ROOT / 'model_trainer/lingbot_vla_v2'
+    files = ('train_remote.py', 'contract.py', 'requirements-train.txt', 'README.md',
+             'training.example.json', 'upstream_reference.json')
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name in files:
+            archive.write(folder / name, 'lingbot_vla_v2/' + name)
+        archive.writestr('lingbot_vla_v2/training.json',
+                         json.dumps(prepared['config'], ensure_ascii=False, indent=2))
+    return Response(buffer.getvalue(), media_type='application/zip',
+                    headers={'Content-Disposition': 'attachment; filename="lingbot_vla_v2_trainer.zip"'})
+
+
 @app.get("/api/train/backends")
 def api_train_backends(force: int = 0):
     if force:
@@ -5197,19 +5744,46 @@ def api_model_eval_start(payload: Optional[dict] = Body(default=None)):
             raise ApiError('已有任务运行中，请等待当前任务结束后再评估', 409)
         values = _deep_merge(load_config().get('model_eval') or {}, payload or {})
         try:
-            params = prepare_evaluation(values, ROOT, LEROBOT_HOME)
+            selected = Path(str(values.get('base_model') or '')).expanduser()
+            if selected and not selected.is_absolute():
+                selected = ROOT / selected
+            policy_type = read_policy(selected).get('type') if selected.is_dir() else ''
+            if policy_type == 'wallx':
+                params = prepare_wallx_evaluation(values, ROOT, LEROBOT_HOME)
+            else:
+                params = prepare_evaluation(values, ROOT, LEROBOT_HOME)
         except (ValueError, TypeError, OSError) as exc:
             raise ApiError(f'评估参数无效：{exc}', 400) from exc
         evaluation_id = os.urandom(12).hex()
         params['result_path'] = str(OUTPUTS_DIR / 'model_evaluations' / (evaluation_id + '.json'))
-        result = _spawn('model-eval', 'ACT 离线模型评估', _py() + ['-u', str(BACKEND_DIR / 'model_eval_worker.py'),
-                        json.dumps(params, ensure_ascii=False)],
-                        env_extra={'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
+        is_wallx = params.get('policy_type') == 'wallx'
+        worker = 'wallx_model_eval_worker.py' if is_wallx else 'model_eval_worker.py'
+        name = 'Wall-OSS-0.5 离线模型评估' if is_wallx else 'ACT 离线模型评估'
+        env_extra = {'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
+        if is_wallx:
+            env_extra['PYTHONPATH'] = (
+                '/media/legion/Data/rebot_models/wallx_eval_deps'
+                + os.pathsep + str(BACKEND_DIR)
+                + os.pathsep + os.environ.get('PYTHONPATH', '')
+            )
+            env_extra['WALLX_VISION_ATTN_IMPLEMENTATION'] = 'flash_attention_2'
+        result = _spawn('model-eval', name,
+                        _py() + ['-u', str(BACKEND_DIR / worker), json.dumps(params, ensure_ascii=False)],
+                        env_extra=env_extra)
+        if STATE.job is not None:
+            STATE.job.policy_type = params.get('policy_type', 'act')
         _MODEL_EVAL_JOBS[evaluation_id] = STATE.job
         while len(_MODEL_EVAL_JOBS) > 20: _MODEL_EVAL_JOBS.pop(next(iter(_MODEL_EVAL_JOBS)))
-        save_config({'model_eval': {**{k: params[k] for k in ('base_model', 'repo_id', 'dataset_dir', 'episodes', 'max_samples', 'batch_size', 'device', 'video_backend')},
+        saved_keys = ('base_model', 'repo_id', 'dataset_dir', 'episodes', 'max_samples', 'batch_size',
+                      'max_batches', 'train_test_split', 'device', 'video_backend')
+        save_config({'model_eval': {**{k: params.get(k) for k in saved_keys if k in params},
                                     'last_evaluation_id': evaluation_id}})
-        return {**result, 'evaluation_id': evaluation_id}
+        return {
+            **result,
+            'evaluation_id': evaluation_id,
+            'policy_type': params.get('policy_type', 'act'),
+            'inference_mode': 'async_policy' if is_wallx else None,
+        }
 
 
 @app.get('/api/model-eval/result')
@@ -5340,6 +5914,125 @@ def api_logs(after: float = 0):
     """日志轮询降级接口：WebSocket 不可用（例如 uvicorn 缺 websockets）时前端改走这里。"""
     events = [e for e in HUB.snapshot(300) if float(e.get("ts") or 0) > after]
     return {"events": events, "server_ts": round(time.time(), 3)}
+
+
+def _read_last_jsonl_record(path: Path) -> Optional[dict]:
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        end = stream.tell()
+        start = max(0, end - 4 * 1024 * 1024)
+        stream.seek(start)
+        data = stream.read()
+    if start:
+        newline = data.find(b"\n")
+        if newline < 0:
+            return None
+        data = data[newline + 1:]
+    lines = data.splitlines()
+    if data and not data.endswith(b"\n"):
+        lines = lines[:-1]
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(record, dict):
+            return record
+    return None
+
+
+@app.get("/api/eval/lingbot-diagnostics/latest")
+def api_eval_lingbot_diagnostics_latest():
+    root = LINGBOT_DIAGNOSTICS_DIR
+    if not root.is_dir():
+        return {"available": False}
+    runs = [
+        path for path in root.iterdir()
+        if path.is_dir() and LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(path.name)
+        and (path / "run.json").is_file()
+    ]
+    if not runs:
+        return {"available": False}
+    run_dir = max(runs, key=lambda path: path.stat().st_mtime)
+    try:
+        manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApiError(f"LingBot 诊断清单读取失败：{exc}", 500) from exc
+    if not isinstance(manifest, dict):
+        raise ApiError("LingBot 诊断清单格式无效", 500)
+
+    inference = _read_last_jsonl_record(run_dir / "inference.jsonl")
+    control = _read_last_jsonl_record(run_dir / "control.jsonl")
+    image_urls = {"source": None, "model_resize": None}
+    action0 = {}
+    if inference is not None:
+        try:
+            request_id = int(inference.get("request_id"))
+        except (TypeError, ValueError):
+            request_id = 0
+        action_names = inference.get("action_names")
+        action_chunk = inference.get("actions_action_deg")
+        if (
+            request_id > 0 and isinstance(action_names, list)
+            and isinstance(action_chunk, list) and action_chunk
+            and isinstance(action_chunk[0], list)
+            and len(action_chunk[0]) == len(action_names)
+        ):
+            action0 = dict(zip(action_names, action_chunk[0]))
+            for view in image_urls:
+                image_path = run_dir / "inputs" / f"request_{request_id:05d}_{view}.jpg"
+                if image_path.is_file() and image_path.resolve().is_relative_to(root.resolve()):
+                    image_urls[view] = (
+                        f"/api/eval/lingbot-diagnostics/image?run_id={run_dir.name}"
+                        f"&request_id={request_id}&view={view}"
+                    )
+
+        inference = {
+            "request_id": request_id,
+            "task": inference.get("task"),
+            "camera_age_ms_at_submit": inference.get("camera_age_ms_at_submit"),
+            "state_action_deg": inference.get("state_action_deg"),
+            "model_inference_ms": inference.get("model_inference_ms"),
+            "end_to_end_ms": inference.get("end_to_end_ms"),
+            "action_age_ms_at_receive": inference.get("action_age_ms_at_receive"),
+            "accepted_by_buffer": inference.get("accepted_by_buffer"),
+            "stale_chunks": inference.get("stale_chunks"),
+            "action0": action0,
+        }
+
+    return {
+        "available": True,
+        "run_id": run_dir.name,
+        "task": manifest.get("task"),
+        "model_dir": manifest.get("model_dir"),
+        "inference": inference,
+        "control": control,
+        "images": image_urls,
+    }
+
+
+@app.get("/api/eval/lingbot-diagnostics/image")
+def api_eval_lingbot_diagnostics_image(run_id: str, request_id: int, view: str):
+    if not LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(run_id):
+        raise ApiError("LingBot 诊断运行编号无效", 400)
+    if request_id < 1:
+        raise ApiError("LingBot 诊断请求编号无效", 400)
+    if view not in ("source", "model_resize"):
+        raise ApiError("LingBot 诊断图像类型无效", 400)
+    root = LINGBOT_DIAGNOSTICS_DIR.resolve()
+    target = root / run_id / "inputs" / f"request_{request_id:05d}_{view}.jpg"
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ApiError("LingBot 诊断图像不存在", 404)
+    return FileResponse(
+        resolved,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ==================================================================
@@ -6129,7 +6822,7 @@ def _llm_config() -> dict:
 def _llm_vision(image_data_url: str, prompt: str, timeout: int = 90) -> dict:
     cfg = _llm_config()
     if not cfg["api_key"]:
-        raise ApiError("还没有配置视觉大模型 API key（到「视觉数据 → AI 设置」填写）", 400)
+        raise ApiError("请先配置视觉模型的 API 密钥", 400)
     body = {
         "model": cfg["model"],
         "temperature": 0,
@@ -6332,7 +7025,7 @@ def _ai_batch_worker(ds_name: str, split: str, skip_labeled: bool,
                 if len(AI_BATCH["errors"]) < 20:
                     AI_BATCH["errors"].append(fn + "：" + _brief(exc))
             AI_BATCH["done"] += 1
-        HUB.log(f"[AI] 批量预标注结束：{AI_BATCH['succeeded']} 成功 / {AI_BATCH['failed']} 失败", "ok")
+        HUB.log(f"[自动标注] 批量预标注结束：{AI_BATCH['succeeded']} 成功 / {AI_BATCH['failed']} 失败", "ok")
     finally:
         AI_BATCH["running"] = False
         AI_BATCH["current"] = ""

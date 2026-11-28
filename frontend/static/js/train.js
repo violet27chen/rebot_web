@@ -8,23 +8,365 @@
   var backends = [];
   var selected = "lerobot";
   var series=A.lossSeries(600), trainAutosave = null, checkpoints = [], inspectSerial = 0;
+  var lossSource = "local"; // 检测到远程训练运行后自动切换
+  var remoteCurveMode = "all";
+  var remoteMetrics = null;
+  var remotePoints = [];
+  var remoteValPoints = [];
+  var remotePollTimer = null;
+  var remoteSyncBusy = false;
+  var remoteWasRunning = false;
+  var remoteRunId = "";
 
-  function draw() {
-    var losses=series.points(),axes=A.lossAxes(series.unit());
-    A.chart(A.el("lossChart"), losses, axes);
-    A.el('lossAxes').textContent='X：'+axes.xLabel+' · Y：'+axes.yLabel+' · 显示最近 600 个训练位置，同一步更新为最新值';
-    var box = A.el("lossCount");
-    if (!box) return;
-    if (!losses.length) {
-      box.textContent = "等待训练指标（loss）…";
+  async function syncRemoteMetrics(force) {
+    if (remoteSyncBusy) return;
+    remoteSyncBusy = true;
+    try {
+      var query = force ? '?force=1&_=' : '?_=';
+      var r = await A.api.get('/api/train/remote-metrics' + query + Date.now());
+      if (r && r.ok) {
+        remoteMetrics = r;
+        if (r.running && Array.isArray(r.points)) {
+          remotePoints = r.points;
+          remoteValPoints = Array.isArray(r.val_points) ? r.val_points : [];
+        } else {
+          remotePoints = [];
+          remoteValPoints = [];
+        }
+        draw();
+      }
+    } catch (e) {
+      console.warn("Fetch remote metrics failed:", e);
+      remoteMetrics = {
+        ok: false,
+        running: false,
+        available: false,
+        summary: "无法连接远程训练服务器，已切换本地曲线"
+      };
+      remotePoints = [];
+      remoteValPoints = [];
+      draw();
+    } finally {
+      remoteSyncBusy = false;
+    }
+  }
+
+  var modalMask = null;
+  var modalScrollTargets = null;
+
+  function modalHost() {
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        return { doc: window.parent.document, win: window.parent };
+      }
+    } catch (e) {
+      // Cross-origin embed falls back to the current document.
+    }
+    return { doc: document, win: window };
+  }
+
+  function lockModalScroll(hostDoc) {
+    if (modalScrollTargets) return;
+    var docs = hostDoc === document ? [document] : [hostDoc, document];
+    modalScrollTargets = docs.map(function (doc) {
+      var html = doc.documentElement, body = doc.body;
+      return {
+        html: html, body: body,
+        htmlOverflow: html.style.overflow,
+        bodyOverflow: body.style.overflow,
+        bodyTouch: body.style.touchAction
+      };
+    });
+    modalScrollTargets.forEach(function (target) {
+      target.html.classList.add("loss-modal-open");
+      target.body.classList.add("loss-modal-open");
+      target.html.style.overflow = "hidden";
+      target.body.style.overflow = "hidden";
+      target.body.style.touchAction = "none";
+    });
+  }
+
+  function unlockModalScroll() {
+    if (!modalScrollTargets) return;
+    modalScrollTargets.forEach(function (target) {
+      target.html.classList.remove("loss-modal-open");
+      target.body.classList.remove("loss-modal-open");
+      target.html.style.overflow = target.htmlOverflow;
+      target.body.style.overflow = target.bodyOverflow;
+      target.body.style.touchAction = target.bodyTouch;
+    });
+    modalScrollTargets = null;
+  }
+
+  function syncRemoteControls() {
+    var running = !!(remoteMetrics && remoteMetrics.running);
+    var nextRunId = running ? String(remoteMetrics.run_id || remoteMetrics.log_path || "") : "";
+    if (running && (!remoteWasRunning || (remoteRunId && nextRunId && nextRunId !== remoteRunId))) {
+      lossSource = "remote";
+    }
+    if (!running && lossSource === "remote") {
+      lossSource = "local";
+      remotePoints = [];
+    }
+    remoteWasRunning = running;
+    remoteRunId = running ? nextRunId : "";
+
+    var label = running
+      ? ("查看远程微调曲线 · " + (remoteMetrics.run_name || "最新训练"))
+      : "查看远程微调曲线";
+    ["tabLossRemote", "modalTabRemote"].forEach(function (id) {
+      var node = id === "modalTabRemote"
+        ? (modalMask && modalMask.querySelector("#" + id))
+        : A.el(id);
+      if (!node) return;
+      node.style.display = running ? "" : "none";
+      node.textContent = label;
+    });
+    ["btnSyncRemoteLoss", "modalBtnSync"].forEach(function (id) {
+      var node = id === "modalBtnSync"
+        ? (modalMask && modalMask.querySelector("#" + id))
+        : A.el(id);
+      if (node) node.style.display = running ? "" : "none";
+    });
+  }
+
+  function ensureWmDashboard(canvasEl) {
+    if (!canvasEl || !canvasEl.parentNode || !canvasEl.parentNode.parentNode) return null;
+    var wrap = canvasEl.parentNode;
+    var parent = wrap.parentNode;
+    var bar = wrap.previousElementSibling;
+    if (!bar || !bar.dataset || bar.dataset.wmBar !== "1") {
+      var doc = canvasEl.ownerDocument || document;
+      bar = doc.createElement("div");
+      bar.dataset.wmBar = "1";
+      bar.style.cssText = "display:none;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;padding:7px 10px;border:1px solid var(--border,#e4e7ec);border-radius:8px;background:var(--surface-2,#f8fafc);font-size:12px;";
+      bar.innerHTML =
+        '<div data-wm-kpis="1" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;"></div>' +
+        '<div class="btn-group sm" data-wm-tabs="1">' +
+          '<button class="btn sm primary" type="button" data-wm-mode="all">全部 5 曲线</button>' +
+          '<button class="btn sm subtle" type="button" data-wm-mode="vla">动作 VLA</button>' +
+          '<button class="btn sm subtle" type="button" data-wm-mode="wm">世界模型 WM</button>' +
+        '</div>';
+      bar.addEventListener("click", function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest("button[data-wm-mode]") : null;
+        if (!btn) return;
+        remoteCurveMode = btn.dataset.wmMode || "all";
+        draw();
+      });
+      parent.insertBefore(bar, wrap);
+    }
+    return bar;
+  }
+
+  function renderWmDashboard(bar, cfg, show) {
+    if (!bar) return;
+    if (!show || !cfg || !cfg.hasWorldModel) {
+      bar.style.display = "none";
+      return;
+    }
+    bar.style.display = "flex";
+    var kpiWrap = bar.querySelector("[data-wm-kpis]");
+    if (kpiWrap) {
+      kpiWrap.innerHTML = (cfg.kpiItems || []).map(function (item) {
+        return '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;background:var(--surface,#fff);border:1px solid var(--border,#e4e7ec);">' +
+          '<span style="width:7px;height:7px;border-radius:50%;background:' + A.esc(item.color) + ';display:inline-block;"></span>' +
+          '<span style="color:var(--text-2,#5b6b82);">' + A.esc(item.label) + '</span>' +
+          '<strong style="color:' + A.esc(item.color) + ';font-variant-numeric:tabular-nums;">' + A.esc(item.value) + '</strong>' +
+        '</span>';
+      }).join("");
+    }
+    var btns = bar.querySelectorAll("button[data-wm-mode]");
+    btns.forEach(function (btn) {
+      var active = btn.dataset.wmMode === remoteCurveMode;
+      btn.className = "btn sm " + (active ? "primary" : "subtle");
+    });
+  }
+
+  function updateChartTarget(canvasEl, axesEl, boxEl, badgeEl, tabRemoteEl, tabLocalEl) {
+    if (!canvasEl) return;
+    var isRemote = (lossSource === "remote");
+    var wmBar = ensureWmDashboard(canvasEl);
+    if (tabRemoteEl) tabRemoteEl.className = "btn sm " + (isRemote ? "primary" : "subtle");
+    if (tabLocalEl) tabLocalEl.className = "btn sm " + (!isRemote ? "primary" : "subtle");
+    if (badgeEl) {
+      badgeEl.style.display = isRemote ? "inline-block" : "none";
+      if (remoteMetrics) {
+        badgeEl.textContent = "远程运行中 · " + (remoteMetrics.server || "172.16.221.13") +
+          (remoteMetrics.run_name ? " · " + remoteMetrics.run_name : "") +
+          (remoteMetrics.has_world_model ? " · V5 世界模型" : "");
+      }
+    }
+
+    if (isRemote) {
+      var pts = remotePoints.slice();
+      var valPts = remoteValPoints.slice();
+      var cfg = A.remoteLossConfig(remoteMetrics, pts, valPts, remoteCurveMode);
+      renderWmDashboard(wmBar, cfg, pts.length > 0);
+      A.chart(canvasEl, pts, {
+        xLabel: cfg.xLabel,
+        yLabel: cfg.yLabel,
+        series: cfg.series
+      });
+      if (axesEl) {
+        axesEl.textContent = cfg.axesText;
+      }
+      if (boxEl) {
+        if (!pts.length && !valPts.length) {
+          boxEl.textContent = remoteMetrics ? remoteMetrics.summary : "正在连接远端微调服务器读取 Loss …";
+          return;
+        }
+        boxEl.textContent = cfg.summaryText;
+      }
+      return;
+    }
+
+    renderWmDashboard(wmBar, null, false);
+    var losses = series.trainPoints(), valLosses = series.valPoints(), axes = A.lossAxes(series.unit());
+    axes.yLabel = "损失值（Train / Val Loss）";
+    axes.series = [
+      { name: "Train Loss", data: losses },
+      { name: "Val Loss", data: valLosses }
+    ];
+    A.chart(canvasEl, losses, axes);
+    if (axesEl) axesEl.textContent = 'X：' + axes.xLabel + ' · Y：' + axes.yLabel + ' · 显示最近 600 个训练位置，同一步更新为最新值';
+    if (!boxEl) return;
+    if (!losses.length && !valLosses.length) {
+      boxEl.textContent = "等待本地 Train / Val Loss 指标…";
       return;
     }
     var vals = losses.map(function (p) { return p.value; });
-    var last = vals[vals.length - 1];
-    var min = Math.min.apply(null, vals);
-    var avg = vals.reduce(function (a, b) { return a + b; }, 0) / vals.length;
-    box.textContent = "最新 " + last.toFixed(4) + " · 最小 " + min.toFixed(4) +
-      " · 平均 " + avg.toFixed(4) + " · " + vals.length + " 点 · 最新位置 " + losses[losses.length-1].step;
+    var last = vals.length ? vals[vals.length - 1] : null;
+    var min = vals.length ? Math.min.apply(null, vals) : null;
+    var avg = vals.length ? vals.reduce(function (a, b) { return a + b; }, 0) / vals.length : null;
+    var valLast = valLosses.length ? valLosses[valLosses.length - 1].value : null;
+    boxEl.textContent = "[本地] Train " + (last === null ? "等待" : last.toFixed(4)) +
+      (valLast === null ? " · Val 等待首次验证" : " · Val " + valLast.toFixed(4)) +
+      (vals.length ? " · Train 最小 " + min.toFixed(4) + " · 平均 " + avg.toFixed(4) : "") +
+      " · " + vals.length + " 个 Train 点";
+  }
+
+  function draw() {
+    syncRemoteControls();
+    updateChartTarget(
+      A.el("lossChart"),
+      A.el("lossAxes"),
+      A.el("lossCount"),
+      A.el("lossRemoteBadge"),
+      A.el("tabLossRemote"),
+      A.el("tabLossLocal")
+    );
+    if (modalMask) {
+      updateChartTarget(
+        modalMask.querySelector("#modalLossCanvas"),
+        modalMask.querySelector("#modalLossAxes"),
+        modalMask.querySelector("#modalLossCount"),
+        modalMask.querySelector("#modalLossBadge"),
+        modalMask.querySelector("#modalTabRemote"),
+        modalMask.querySelector("#modalTabLocal")
+      );
+    }
+  }
+
+  function openLossModal() {
+    if (modalMask) return;
+    var host = modalHost();
+    modalMask = document.createElement("div");
+    modalMask.className = "modal-mask loss-chart-modal";
+    modalMask.style.cssText = "position:fixed;inset:0;width:100vw;height:100dvh;display:block;padding:16px;overflow:hidden;z-index:9000;background:rgba(16,24,40,.62);backdrop-filter:blur(4px);";
+
+    modalMask.innerHTML =
+      '<div class="client-modal" style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(1160px,calc(100vw - 32px));height:min(86dvh,820px);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;border-radius:12px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.36);">' +
+        '<div class="cm-head" style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">' +
+          '<div style="display:inline-flex;align-items:center;gap:10px;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:600;">Loss 曲线 · 居中放大视图</h2>' +
+            '<span class="badge ok" id="modalLossBadge" style="font-size:12px;font-weight:600;padding:2px 8px;">远程 · 172.16.221.13</span>' +
+          '</div>' +
+          '<div style="display:inline-flex;align-items:center;gap:8px;">' +
+            '<div class="btn-group sm" id="modalLossTabs">' +
+              '<button class="btn sm primary" type="button" id="modalTabRemote" title="切换查看远程微调曲线">查看远程微调曲线</button>' +
+              '<button class="btn sm subtle" type="button" id="modalTabLocal" title="切换查看本地训练曲线">查看本地训练曲线</button>' +
+            '</div>' +
+            '<button class="btn sm" type="button" id="modalBtnSync" title="刷新远端指标">刷新指标</button>' +
+            '<button class="btn subtle sm" type="button" id="modalCloseX" style="font-size:18px;line-height:1;padding:4px 8px;" title="关闭 (Esc)">✕</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cm-body" style="padding:16px 20px;flex:1;display:flex;flex-direction:column;min-height:0;background:var(--surface);">' +
+          '<div style="flex:1;width:100%;height:58vh;min-height:420px;position:relative;" id="modalCanvasWrap">' +
+            '<canvas id="modalLossCanvas" style="width:100%;height:100%;display:block;"></canvas>' +
+          '</div>' +
+          '<div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+            '<p class="hint" id="modalLossAxes" style="margin:0;font-size:13px;"></p>' +
+            '<span class="sub" id="modalLossCount" style="font-size:13px;font-weight:600;"></span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cm-foot" style="padding:10px 20px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;background:var(--surface-2);">' +
+          '<span class="hint" style="margin:0;font-size:12px;">提示：按 ESC 键或点击外部背景处可退出放大显示</span>' +
+          '<button class="btn primary sm" type="button" id="modalCloseBtn">关闭</button>' +
+        '</div>' +
+      '</div>';
+
+    host.doc.body.appendChild(modalMask);
+    lockModalScroll(host.doc);
+    function preventScroll(e) { e.preventDefault(); }
+    modalMask._preventScroll = preventScroll;
+    modalMask.addEventListener("wheel", preventScroll, { passive: false });
+    modalMask.addEventListener("touchmove", preventScroll, { passive: false });
+
+    function onKey(e) {
+      if (e.key === "Escape") closeLossModal();
+    }
+    var eventDocs = host.doc === document ? [document] : [host.doc, document];
+    eventDocs.forEach(function (doc) { doc.addEventListener("keydown", onKey); });
+    modalMask._onKey = onKey;
+    modalMask._eventDocs = eventDocs;
+
+    modalMask.addEventListener("click", function(e) {
+      if (e.target === modalMask) closeLossModal();
+    });
+
+    var closeX = modalMask.querySelector("#modalCloseX");
+    var closeBtn = modalMask.querySelector("#modalCloseBtn");
+    if (closeX) closeX.addEventListener("click", closeLossModal);
+    if (closeBtn) closeBtn.addEventListener("click", closeLossModal);
+
+    var tabR = modalMask.querySelector("#modalTabRemote");
+    var tabL = modalMask.querySelector("#modalTabLocal");
+    var btnS = modalMask.querySelector("#modalBtnSync");
+
+    if (tabR) tabR.addEventListener("click", function() {
+      if (!remoteMetrics || !remoteMetrics.running) return;
+      lossSource = "remote";
+      draw();
+      syncRemoteMetrics(true);
+    });
+    if (tabL) tabL.addEventListener("click", function() {
+      lossSource = "local";
+      draw();
+    });
+    if (btnS) btnS.addEventListener("click", function() {
+      if (!remoteMetrics || !remoteMetrics.running) return;
+      syncRemoteMetrics(true);
+    });
+
+    setTimeout(function() {
+      draw();
+    }, 30);
+  }
+
+  function closeLossModal() {
+    if (!modalMask) return;
+    if (modalMask._onKey && modalMask._eventDocs) {
+      modalMask._eventDocs.forEach(function (doc) {
+        doc.removeEventListener("keydown", modalMask._onKey);
+      });
+    }
+    if (modalMask._preventScroll) {
+      modalMask.removeEventListener("wheel", modalMask._preventScroll);
+      modalMask.removeEventListener("touchmove", modalMask._preventScroll);
+    }
+    modalMask.remove();
+    modalMask = null;
+    unlockModalScroll();
   }
 
   function num(id, fallback) {
@@ -314,6 +656,7 @@
   }
 
   function isPolicyCheckpoint(c){return c.can_finetune !== false && (c.policy_type || /(?:^|\/)pretrained_model\/?$/.test(c.path));}
+  function canOfflineEval(c){return c.can_offline_eval===true||c.policy_type==='act'||(!c.policy_type&&c.can_finetune!==false);}
   function populateCheckpoints(){
     var select=A.el('l_checkpoint'),type=str('l_policy_type'),base=str('l_base_model');
     var choices=checkpoints.filter(function(c){return isPolicyCheckpoint(c)&&(!c.policy_type||c.policy_type===type);});
@@ -351,7 +694,7 @@
         body.innerHTML = r.checkpoints.map(function (c) {
           return "<tr><td><code>" + A.esc(c.path) + "</code>" +
             (c.config ? '<br><span class="muted">' + A.esc(c.config) + "</span>" : "") +
-            '</td><td>' + (isPolicyCheckpoint(c) ? '<button type="button" class="btn sm" data-ckpt-finetune="' + A.esc(c.path) + '">用于微调</button> ' + (!c.policy_type || c.policy_type==='act' ? '<button type="button" class="btn sm" data-model-eval="'+A.esc(c.path)+'">离线评估</button> ' : '') : '') + '<button type="button" class="btn sm danger" data-app-nofb ' +
+            '</td><td>' + (isPolicyCheckpoint(c) ? '<button type="button" class="btn sm" data-ckpt-finetune="' + A.esc(c.path) + '">用于微调</button> ' : '') + (canOfflineEval(c) ? '<button type="button" class="btn sm" data-model-eval="'+A.esc(c.path)+'">离线评估</button> ' : '') + '<button type="button" class="btn sm danger" data-app-nofb ' +
             'data-ckpt-del="' + A.esc(c.path) + '">删除</button></td></tr>';
         }).join("");
       } else {
@@ -543,7 +886,7 @@
   A.click("btnStop", function () {
     A.action(async function () {
       await A.stop();
-      A.ok("已请求停止；归零任务会从当前位置慢速收工", "#trainAlert");
+      A.ok("已请求停止；归零任务会从当前位置受控收工", "#trainAlert");
       A.refreshStatus();
     }, "#trainAlert");
   });
@@ -613,7 +956,30 @@
   A.click("btnFillDs", function () {
     A.action(function () { return syncDatasetDirFromRepo(true); }, "#trainAlert");
   });
-  A.click("btnClearLoss", function () { series.clear();draw(); });
+  A.click("btnZoomLoss", openLossModal);
+  A.click("lossChartWrap", openLossModal);
+  A.click("tabLossRemote", function () {
+    if (!remoteMetrics || !remoteMetrics.running) return;
+    lossSource = "remote";
+    draw();
+    syncRemoteMetrics(true);
+  });
+  A.click("tabLossLocal", function () {
+    lossSource = "local";
+    draw();
+  });
+  A.click("btnSyncRemoteLoss", function () {
+    if (!remoteMetrics || !remoteMetrics.running) return;
+    syncRemoteMetrics(true);
+  });
+  A.click("btnClearLoss", function () {
+    if (lossSource === "remote") {
+      remotePoints = [];
+    } else {
+      series.clear();
+    }
+    draw();
+  });
   A.click("btnReloadCkpt", function () { loadCheckpoints(); });
   A.click('btnRefreshModels',function(){A.action(loadCheckpoints,'#trainAlert');});
 
@@ -630,6 +996,22 @@
     series.add(ev);
   });
   draw();
+
+  await syncRemoteMetrics(true);
+  function refreshLossWhenVisible() {
+    if (document.hidden) return;
+    draw();
+    syncRemoteMetrics(true);
+  }
+  window.addEventListener("focus", refreshLossWhenVisible);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refreshLossWhenVisible();
+  });
+  if (!remotePollTimer) {
+    remotePollTimer = setInterval(function () {
+      syncRemoteMetrics(false);
+    }, 3000);
+  }
 
   await A.action(loadConfig, "#trainAlert");
   await loadBackends(true);
