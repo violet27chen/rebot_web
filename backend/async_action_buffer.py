@@ -157,12 +157,13 @@ class FullActionChunkBuffer:
     silently discarded.
     """
 
-    def __init__(self, dimension, fps, max_age=1.5, align_obs_tick=False, blend_steps=0):
+    def __init__(self, dimension, fps, max_age=1.5, align_obs_tick=False, blend_steps=0, overlap_handoff=False):
         self.dimension = int(dimension)
         self.fps = float(fps)
         self.max_age = float(max_age)
         self.align_obs_tick = bool(align_obs_tick)
         self.blend_steps = max(0, int(blend_steps))
+        self.overlap_handoff = bool(overlap_handoff)
         self.reset()
 
     def reset(self):
@@ -174,6 +175,8 @@ class FullActionChunkBuffer:
         self.stale_chunks = 0
         self.activated_chunks = 0
         self.last_accepted_steps = 0
+        self.executed_steps = 0
+        self.last_skip_steps = 0
 
     @staticmethod
     def _position(item, tick):
@@ -187,36 +190,57 @@ class FullActionChunkBuffer:
             return len(self.active["actions"]) - offset
         return max(0, len(self.active["actions"]) - offset)
 
-    def _activate(self, item, tick):
+    def _activate(self, item, tick, *, now=None, overlap_tail=None):
+        if now is not None:
+            age = now - item["observed_at"]
+            if age < 0 or age > self.max_age:
+                self.stale_chunks += 1
+                self.prefetched = None
+                return False
         actions = item["actions"]
         obs_tick = int(item.get("obs_tick", tick))
-        # 异步预取时间对齐修复：当开启 align_obs_tick 时，跳过观测时刻(obs_tick)到当前激活时刻(tick)
-        # 之间已过期的旧动作前缀，避免切块时从 actions[0] 回放把机械臂往回倒带拽回。
+        obs_exec_step = item.get("obs_exec_step")
+        # 异步预取时间对齐修复：优先按观测到激活之间实际推进的动作步数跳过过期前缀，
+        # 避免空闲悬停期间误裁剪动作0，或切块时从 actions[0] 回放把机械臂往回拽。
         if self.align_obs_tick:
-            skip = max(0, int(tick) - obs_tick)
+            if obs_exec_step is not None:
+                skip = max(0, self.executed_steps - int(obs_exec_step))
+            else:
+                skip = max(0, int(tick) - obs_tick)
             if skip > 0 and len(actions) > 6:
                 skip = min(skip, len(actions) - 6)
                 actions = actions[skip:].copy()
             else:
+                skip = 0
                 actions = actions.copy()
         else:
+            skip = 0
             actions = actions.copy()
-        if self.last_action is not None and self.blend_steps > 0 and len(actions) > 0:
+        self.last_skip_steps = skip
+        if self.blend_steps > 0 and len(actions) > 0:
             n_blend = min(self.blend_steps, len(actions))
-            for k in range(n_blend):
-                alpha = (k + 1) / float(n_blend + 1)
-                actions[k] = self.last_action * (1.0 - alpha) + actions[k] * alpha
+            if overlap_tail is not None and len(overlap_tail) > 0:
+                for k in range(n_blend):
+                    alpha = 0.5 * (1.0 - math.cos(math.pi * (k + 1) / float(n_blend + 1)))
+                    old_ref = overlap_tail[min(k, len(overlap_tail) - 1)]
+                    actions[k] = old_ref * (1.0 - alpha) + actions[k] * alpha
+            elif self.last_action is not None:
+                for k in range(n_blend):
+                    alpha = (k + 1) / float(n_blend + 1)
+                    actions[k] = self.last_action * (1.0 - alpha) + actions[k] * alpha
         self.active = {
             "generation": item["generation"],
             "request_id": item["request_id"],
             "observed_at": item["observed_at"],
             "obs_tick": obs_tick,
+            "obs_exec_step": obs_exec_step,
             "start_tick": int(tick),
             "actions": actions,
         }
         self.prefetched = None
         self.activated_chunks += 1
         self.last_accepted_steps = len(actions)
+        return True
 
     def _validated(self, result, now, tick):
         if result["generation"] != self.generation or result["request_id"] <= self.last_request:
@@ -229,24 +253,30 @@ class FullActionChunkBuffer:
         if (values.ndim != 2 or values.shape[0] < 1 or
                 values.shape[1] != self.dimension or not np.isfinite(values).all()):
             raise AsyncActionError("异步策略返回的动作维度或数值无效")
+        raw_exec = result.get("obs_exec_step")
         return {
             "generation": result["generation"],
             "request_id": result["request_id"],
             "observed_at": result["observed_at"],
             "obs_tick": int(result.get("start_tick", tick)),
+            "obs_exec_step": None if raw_exec is None else int(raw_exec),
             "start_tick": int(tick),
             "actions": values,
         }
 
     def put(self, result, now, tick):
-        """Store a fresh chunk for the next boundary, or start it immediately."""
+        """Store a fresh chunk for the next boundary, or hand off immediately with overlap blending."""
         item = self._validated(result, now, tick)
         if item is None:
             return False
         self.last_request = item["request_id"]
         self.last_accepted_steps = len(item["actions"])
         if self.active is None or self._remaining(tick) == 0:
-            self._activate(item, tick)
+            return self._activate(item, tick, now=now)
+        elif self.overlap_handoff and self.align_obs_tick:
+            offset = max(0, self._position(self.active, tick))
+            old_tail = self.active["actions"][offset:]
+            return self._activate(item, tick, now=now, overlap_tail=old_tail)
         else:
             # A control loop submits only one request at a time.  Keeping the
             # newest result here makes recovery explicit if a caller submits
@@ -256,15 +286,14 @@ class FullActionChunkBuffer:
 
     def put_synchronous(self, result, now, tick):
         """Activate a completed chunk from action zero at the response tick."""
-        item = self._validated({**result, "start_tick": tick}, now, tick)
+        item = self._validated({**result, "start_tick": tick, "obs_exec_step": None}, now, tick)
         if item is None:
             return False
         self.last_request = item["request_id"]
         self.last_accepted_steps = len(item["actions"])
-        self._activate(item, tick)
-        return True
+        return self._activate(item, tick, now=now)
 
-    def take(self, tick):
+    def take(self, tick, now=None):
         """Return the active action; switch to a complete prefetched chunk at expiry."""
         if self.active is not None:
             offset = self._position(self.active, tick)
@@ -272,20 +301,40 @@ class FullActionChunkBuffer:
             if 0 <= offset < len(actions):
                 act = actions[offset].copy()
                 self.last_action = act
+                self.executed_steps += 1
                 return act
             if offset < len(actions):
                 return None
             self.active = None
         if self.prefetched is not None:
-            self._activate(self.prefetched, tick)
-            act = self.active["actions"][0].copy()
-            self.last_action = act
-            return act
+            if self._activate(self.prefetched, tick, now=now):
+                act = self.active["actions"][0].copy()
+                self.last_action = act
+                self.executed_steps += 1
+                return act
+            return None
         return None
 
     def remaining(self, tick):
         """Number of active actions including the current tick."""
         return self._remaining(tick)
+
+    def remaining_tail_span(self, tick, indices):
+        """Max peak-to-peak angle span (deg) remaining in the active chunk for the given joint indices."""
+        if self.active is None:
+            return 0.0
+        offset = max(0, self._position(self.active, tick))
+        tail = self.active["actions"][offset:]
+        if len(tail) <= 1:
+            return 0.0
+        spans = [float(np.ptp(tail[:, int(i)])) for i in indices if 0 <= int(i) < tail.shape[1]]
+        return max(spans) if spans else 0.0
+
+    def active_end_target(self):
+        """Return the final action vector of the currently active chunk, if any."""
+        if self.active is None or len(self.active["actions"]) == 0:
+            return None
+        return self.active["actions"][-1].copy()
 
     def needs_prediction(self, tick, lead):
         """Whether the queue can accept one full-chunk prefetch."""

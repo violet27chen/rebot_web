@@ -17,18 +17,38 @@
 """
 import math
 
-# 默认全局安全运动学边界常量
-HOME_SPEED_RAD_S = 0.50      # 默认回零最高关节角速度 (rad/s)，约 28.6 deg/s
-HOME_ACCEL_RAD_S2 = 0.75     # 默认回零最高关节角加速度 (rad/s²)，保持平滑起停
-HOME_MAX_SPEED_RAD_S = 0.75
-HOME_MAX_ACCEL_RAD_S2 = 1.0
-HOME_COMMAND_SPEED_RAD_S = 0.75  # 电机限速高于轨迹峰值，给正常伺服跟随保留余量
-HOME_FOLLOWING_ERROR_RAD = 0.25  # 连续超差才熔断，避免单次总线延迟造成误报
+# 机械臂关节（1~6 轴）全局安全运动学边界常量
+HOME_SPEED_RAD_S = 0.65      # 默认回零最高关节角速度 (rad/s)，约 37.2 deg/s
+HOME_ACCEL_RAD_S2 = 1.00     # 默认回零最高关节角加速度 (rad/s²)，保持平滑起停
+HOME_MAX_SPEED_RAD_S = 1.00
+HOME_MAX_ACCEL_RAD_S2 = 1.50
+HOME_COMMAND_SPEED_RAD_S = 1.80  # 电机限速留足抗重力余量，避免肩肘抬升段误触发跟随超差
+HOME_FOLLOWING_ERROR_RAD = 0.38  # ~21.8 deg 连续超差才熔断，兼顾抗重力滞后与真堵转保护
 HOME_FOLLOWING_ERROR_SAMPLES = 3
+HOME_MIN_DURATION_S = 1.0    # 机械臂关节阶段最短执行耗时 (秒)
 HOME_HZ = 50.0               # 默认控制循环离散采样频率 (50Hz，每步 20ms)
 
+# 夹爪（7 轴，约 6:1 减速比：电机 2.0 rad/s ≈ 夹爪 19 deg/s）独立安全边界常量
+HOME_GRIPPER_SPEED_RAD_S = 2.00
+HOME_GRIPPER_ACCEL_RAD_S2 = 3.50
+HOME_GRIPPER_MAX_SPEED_RAD_S = 3.50
+HOME_GRIPPER_MAX_ACCEL_RAD_S2 = 6.00
+HOME_GRIPPER_COMMAND_SPEED_RAD_S = 3.20
+HOME_GRIPPER_FOLLOWING_ERROR_RAD = 0.40  # ~3.8 deg 夹爪角误差，兼顾轻力矩顺滑收回与堵转检测
+HOME_GRIPPER_MIN_DURATION_S = 0.6
 
-def trajectory(start, target, *, speed=HOME_SPEED_RAD_S, acceleration=HOME_ACCEL_RAD_S2, hz=HOME_HZ, min_duration=2.0):
+
+def trajectory(
+    start,
+    target,
+    *,
+    speed=HOME_SPEED_RAD_S,
+    acceleration=HOME_ACCEL_RAD_S2,
+    hz=HOME_HZ,
+    min_duration=2.0,
+    max_speed=HOME_MAX_SPEED_RAD_S,
+    max_acceleration=HOME_MAX_ACCEL_RAD_S2,
+):
     """
     基于五次多项式（Minimum-Jerk）生成满足速度与加速度限制的多关节平滑回零插值轨迹。
 
@@ -46,10 +66,12 @@ def trajectory(start, target, *, speed=HOME_SPEED_RAD_S, acceleration=HOME_ACCEL
     Args:
         start (Sequence[float]): 各关节起始实测角度列表或元组 (单位: rad)。
         target (Sequence[float]): 各关节目标回零角度列表或元组 (单位: rad)。
-        speed (float, optional): 最大允许角速度 (rad/s)，必须在 (0, 0.75] 之间。
-        acceleration (float, optional): 最大允许角加速度 (rad/s²)，必须在 (0, 1.0] 之间。
+        speed (float, optional): 最大允许角速度 (rad/s)，必须在 (0, max_speed] 之间。
+        acceleration (float, optional): 最大允许角加速度 (rad/s²)，必须在 (0, max_acceleration] 之间。
         hz (float, optional): 轨迹输出采样频率 (Hz)，必须在 [10, 100] 之间。
         min_duration (float, optional): 轨迹最短执行耗时 (秒)，默认 2.0s，防止极短距离剧烈抖动。
+        max_speed (float, optional): 本阶段允许的最高速度上限 (rad/s)，默认 1.00。
+        max_acceleration (float, optional): 本阶段允许的最高加速度上限 (rad/s²)，默认 1.50。
 
     Yields:
         Tuple[float, Tuple[float, ...]]: 每一帧生成 (interval, joint_positions)，其中
@@ -66,10 +88,15 @@ def trajectory(start, target, *, speed=HOME_SPEED_RAD_S, acceleration=HOME_ACCEL
         raise ValueError('归零需要完整的有限实测角度')
 
     # 步骤 2：校验运动学约束参数的物理合理性（严格限定上限，杜绝配置危险高速）
-    if not all(math.isfinite(v) for v in (speed, acceleration, hz, min_duration)) or \
-       not (0 < speed <= HOME_MAX_SPEED_RAD_S) or \
-       not (0 < acceleration <= HOME_MAX_ACCEL_RAD_S2) or \
-       not (10 <= hz <= 100) or min_duration < 0:
+    if (
+        not all(math.isfinite(v) for v in (speed, acceleration, hz, min_duration, max_speed, max_acceleration))
+        or not (0 < max_speed <= HOME_GRIPPER_MAX_SPEED_RAD_S)
+        or not (0 < max_acceleration <= HOME_GRIPPER_MAX_ACCEL_RAD_S2)
+        or not (0 < speed <= max_speed)
+        or not (0 < acceleration <= max_acceleration)
+        or not (10 <= hz <= 100)
+        or min_duration < 0
+    ):
         raise ValueError('归零速度、加速度或采样频率无效')
 
     # 步骤 3：计算各关节中最大的运动位移（弧度绝对值）

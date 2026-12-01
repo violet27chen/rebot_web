@@ -210,6 +210,190 @@ class LingBotEvalModeTests(unittest.TestCase):
                     'outputs/train/lingbotvla_step800/checkpoints/000800/pretrained_model'
                 )
 
+    def test_right_retract_interlock_lifts_before_sweeping_right(self):
+        from backend.lingbot_eval_entry import NUM_JOINTS, _apply_right_retract_interlock
+        measured = np.zeros(NUM_JOINTS, dtype=np.float32)
+        measured[7] = -47.0
+        measured[8] = 122.0
+        target = measured.copy()
+        target[7] = -10.0
+        target[8] = 95.0
+        self.assertTrue(_apply_right_retract_interlock(target, measured))
+        self.assertLessEqual(float(target[8]), 68.0)
+        self.assertLessEqual(float(target[7]), float(measured[7]) + 3.0)
+
+        # Once lifted clear off cardboard (R_lift <= 102 deg), allow normal rightward retraction without pinning.
+        cleared_measured = measured.copy()
+        cleared_measured[8] = 95.0
+        cleared_target = cleared_measured.copy()
+        cleared_target[7] = -10.0
+        cleared_target[8] = 75.0
+        cleared_orig = cleared_target.copy()
+        self.assertFalse(_apply_right_retract_interlock(cleared_target, cleared_measured))
+        np.testing.assert_allclose(cleared_target, cleared_orig)
+
+        push_target = measured.copy()
+        push_target[7] = -55.0
+        push_target[8] = 120.0
+        push_orig = push_target.copy()
+        self.assertFalse(_apply_right_retract_interlock(push_target, measured))
+        np.testing.assert_allclose(push_target, push_orig)
+
+        high_measured = measured.copy()
+        high_measured[8] = 47.0
+        high_target = high_measured.copy()
+        high_target[7] = 10.0
+        high_orig = high_target.copy()
+        self.assertFalse(_apply_right_retract_interlock(high_target, high_measured))
+        np.testing.assert_allclose(high_target, high_orig)
+
+    def test_motion_aware_async_prefetch_defers_during_active_push_sweep(self):
+        from backend.async_action_buffer import FullActionChunkBuffer
+        from backend.lingbot_eval_entry import NUM_JOINTS, _should_prefetch_async
+        buf = FullActionChunkBuffer(NUM_JOINTS, 18.0, max_age=1.5, align_obs_tick=True, blend_steps=4, overlap_handoff=False)
+        actions = np.zeros((50, NUM_JOINTS), dtype=np.float32)
+        actions[:, 7] = np.linspace(10.0, -50.0, 50, dtype=np.float32)
+        actions[35:, 7] = np.linspace(-6.0, -50.0, 15, dtype=np.float32)
+        self.assertTrue(buf.put({
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'obs_exec_step': 0,
+            'observed_at': 10.0,
+            'actions': actions,
+        }, 10.0, 0))
+        # At tick 35, remaining is 15 > lead 14, and even at tick 36 (remaining=14), span is > 12 deg so defer.
+        self.assertFalse(_should_prefetch_async(buf, 35, 14))
+        self.assertFalse(_should_prefetch_async(buf, 36, 14))
+        # By tick 46, remaining R_pan sweep (-40.6 -> -50.0) is <= 12 deg, so prefetch triggers.
+        self.assertTrue(_should_prefetch_async(buf, 46, 14))
+        # When remaining == 0 (tick 50), prefetch always triggers.
+        self.assertTrue(_should_prefetch_async(buf, 50, 14))
+
+    def test_transient_serial_timeout_detection(self):
+        from backend.lingbot_eval_entry import _is_transient_serial_timeout
+        self.assertTrue(
+            _is_transient_serial_timeout(
+                RuntimeError("request_feedback failed: dm-serial write failed: Operation timed out")
+            )
+        )
+        self.assertTrue(
+            _is_transient_serial_timeout(
+                RuntimeError("send_pos_vel failed: dm-serial timeout")
+            )
+        )
+        self.assertFalse(_is_transient_serial_timeout(RuntimeError("motor 1 fault 13")))
+        self.assertFalse(_is_transient_serial_timeout(RuntimeError("Operation timed out")))
+
+    def test_physical_lag_defers_prefetch_and_triggers_push_settle(self):
+        from backend.async_action_buffer import FullActionChunkBuffer
+        from backend.lingbot_eval_entry import NUM_JOINTS, _needs_push_settle, _should_prefetch_async
+        buf = FullActionChunkBuffer(NUM_JOINTS, 18.0, max_age=1.5, align_obs_tick=True, blend_steps=4, overlap_handoff=False)
+        actions = np.zeros((50, NUM_JOINTS), dtype=np.float32)
+        actions[:, 7] = np.linspace(10.0, -52.0, 50, dtype=np.float32)
+        actions[46:, 7] = np.array([-47.7, -50.2, -52.0, -52.0], dtype=np.float32)
+        self.assertTrue(buf.put({
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'obs_exec_step': 0,
+            'observed_at': 10.0,
+            'actions': actions,
+        }, 10.0, 0))
+        measured_lagging = np.zeros(NUM_JOINTS, dtype=np.float32)
+        measured_lagging[7] = -9.1
+        # Even at tick=46 where commanded tail span <= 12 deg, physical motor lags 42.9 deg behind -> defer!
+        self.assertFalse(_should_prefetch_async(buf, 46, 14, measured=measured_lagging))
+        # Once physical arm catches up within 14 deg (-42.0 vs -52.0), allow prefetch.
+        measured_caught_up = measured_lagging.copy()
+        measured_caught_up[7] = -42.0
+        self.assertTrue(_should_prefetch_async(buf, 46, 14, measured=measured_caught_up))
+
+        end_action = actions[-1]
+        measured_half = np.zeros(NUM_JOINTS, dtype=np.float32)
+        measured_half[7] = -29.6
+        self.assertTrue(_needs_push_settle(end_action, measured_half))
+        measured_gap_11_6 = np.zeros(NUM_JOINTS, dtype=np.float32)
+        measured_gap_11_6[7] = -40.4
+        self.assertTrue(_needs_push_settle(end_action, measured_gap_11_6))
+        measured_settled = np.zeros(NUM_JOINTS, dtype=np.float32)
+        measured_settled[7] = -46.0
+        self.assertFalse(_needs_push_settle(end_action, measured_settled))
+
+        # Mid-air right-arm lowering: R_lift lags 26.9 deg behind final 87.8 deg -> defer prefetch and trigger settle.
+        buf_lift = FullActionChunkBuffer(NUM_JOINTS, 18.0, max_age=1.5, align_obs_tick=True, blend_steps=4, overlap_handoff=False)
+        lift_actions = np.zeros((50, NUM_JOINTS), dtype=np.float32)
+        lift_actions[:, 8] = np.linspace(30.0, 87.8, 50, dtype=np.float32)
+        lift_actions[46:, 8] = np.array([84.0, 86.0, 87.8, 87.8], dtype=np.float32)
+        self.assertTrue(buf_lift.put({
+            'generation': buf_lift.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'obs_exec_step': 0,
+            'observed_at': 10.0,
+            'actions': lift_actions,
+        }, 10.0, 0))
+        m_midair = np.zeros(NUM_JOINTS, dtype=np.float32)
+        m_midair[8] = 60.9
+        self.assertFalse(_should_prefetch_async(buf_lift, 46, 14, measured=m_midair))
+        self.assertTrue(_needs_push_settle(lift_actions[-1], m_midair))
+        m_landed = np.zeros(NUM_JOINTS, dtype=np.float32)
+        m_landed[8] = 78.0
+        self.assertTrue(_should_prefetch_async(buf_lift, 46, 14, measured=m_landed))
+        self.assertFalse(_needs_push_settle(lift_actions[-1], m_landed))
+
+    def test_center_collision_interlock_releases_left_arm_once_right_arm_lifts_clear(self):
+        from backend.lingbot_eval_entry import NUM_JOINTS, _apply_center_collision_interlock
+        # Case 1: Right arm low in center -> clamp left arm pan <= 5 and lift <= 75.
+        m_low = np.zeros(NUM_JOINTS, dtype=np.float32)
+        m_low[7], m_low[8] = -45.0, 110.0
+        t_low = m_low.copy()
+        t_low[0], t_low[1] = 35.0, 90.0
+        self.assertTrue(_apply_center_collision_interlock(t_low, m_low))
+        self.assertLessEqual(float(t_low[0]), 5.0)
+        self.assertLessEqual(float(t_low[1]), 75.0)
+
+        # Case 2: Right arm cleared above box top (R_lift <= 96) -> release left arm up to 28 and keep lift untouched.
+        m_high = np.zeros(NUM_JOINTS, dtype=np.float32)
+        m_high[7], m_high[8] = -40.0, 90.0
+        t_high = m_high.copy()
+        t_high[0], t_high[1] = 35.0, 90.0
+        self.assertTrue(_apply_center_collision_interlock(t_high, m_high))
+        self.assertEqual(float(t_high[0]), 28.0)
+        self.assertEqual(float(t_high[1]), 90.0)
+
+        # Case 3: Left arm in center -> clamp right arm pan >= -25.
+        m_left = np.zeros(NUM_JOINTS, dtype=np.float32)
+        m_left[0], m_left[7] = 20.0, -5.0
+        t_left = m_left.copy()
+        t_left[7] = -40.0
+        self.assertTrue(_apply_center_collision_interlock(t_left, m_left))
+        self.assertGreaterEqual(float(t_left[7]), -25.0)
+
+    def test_left_retract_interlock_allows_center_relay_and_protects_deep_left(self):
+        from backend.lingbot_eval_entry import NUM_JOINTS, _apply_left_retract_interlock
+        # Case 1: Center relay reach & press (high or already lowered at L_pan >= 0) -> untouched.
+        for l_pan, l_lift, tgt_pan, tgt_lift in (
+            (16.8, 72.0, 34.7, 99.9),
+            (14.6, 105.4, 34.7, 91.2),
+        ):
+            measured = np.zeros(NUM_JOINTS, dtype=np.float32)
+            measured[0], measured[1] = l_pan, l_lift
+            target = measured.copy()
+            target[0], target[1] = tgt_pan, tgt_lift
+            orig = target.copy()
+            self.assertFalse(_apply_left_retract_interlock(target, measured))
+            np.testing.assert_allclose(target, orig)
+
+        # Case 2: Deep-left low rightward sweep-back -> lift first before sweeping right.
+        deep_measured = np.zeros(NUM_JOINTS, dtype=np.float32)
+        deep_measured[0], deep_measured[1] = -35.0, 95.0
+        deep_target = deep_measured.copy()
+        deep_target[0], deep_target[1] = 10.0, 90.0
+        self.assertTrue(_apply_left_retract_interlock(deep_target, deep_measured))
+        self.assertLessEqual(float(deep_target[1]), 68.0)
+        self.assertLessEqual(float(deep_target[0]), float(deep_measured[0]) + 2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

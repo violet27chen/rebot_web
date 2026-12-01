@@ -465,11 +465,17 @@ class SeeedB601FollowerBase(Robot):
         tau = compute_generalized_gravity(model=model, q=q)
         return {name: float(tau[qi]) for name, qi in pairing.items()}
 
-    def safe_zero(self, step_interval_s: float = 0.02, exit_on_complete: bool = True) -> None:
+    def safe_zero(self, step_interval_s: float = 1 / 30, exit_on_complete: bool = True) -> None:
         """Slow measured-pose return; never use send_action's runtime speed."""
         from .homing_profile import (
-            trajectory, HOME_SPEED_RAD_S, HOME_COMMAND_SPEED_RAD_S,
-            HOME_FOLLOWING_ERROR_RAD, HOME_FOLLOWING_ERROR_SAMPLES,
+            trajectory, HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+            HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+            HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
+            HOME_FOLLOWING_ERROR_SAMPLES, HOME_MIN_DURATION_S,
+            HOME_GRIPPER_SPEED_RAD_S, HOME_GRIPPER_ACCEL_RAD_S2,
+            HOME_GRIPPER_MAX_SPEED_RAD_S, HOME_GRIPPER_MAX_ACCEL_RAD_S2,
+            HOME_GRIPPER_COMMAND_SPEED_RAD_S, HOME_GRIPPER_FOLLOWING_ERROR_RAD,
+            HOME_GRIPPER_MIN_DURATION_S,
         )
         sync=getattr(self,'_coordinated_shutdown',None)
         publisher=None
@@ -484,10 +490,19 @@ class SeeedB601FollowerBase(Robot):
         ids={send:name for name,(send,_) in self.config.motor_can_ids.items()}
         try:
             if set(ids)!=set(range(1,8)):raise RuntimeError('safe_zero requires all 7 motor mappings')
+            def _tx_retry(fn,*args):
+                for attempt in range(3):
+                    try:return fn(*args)
+                    except Exception as exc:
+                        msg=str(exc).lower()
+                        if attempt<2 and ('timed out' in msg or 'timeout' in msg):
+                            time.sleep(.008)
+                            continue
+                        raise
             def read():
                 if sync:sync.check()
-                for name in ids.values():self.motors[name].request_feedback()
-                time.sleep(.015);self.bus.poll_feedback_once()
+                for name in ids.values():_tx_retry(self.motors[name].request_feedback)
+                time.sleep(.015);self.bus.poll_feedback_once();self.bus.poll_feedback_once()
                 states={i:self.motors[name].get_state() for i,name in ids.items()}
                 for i,st in states.items():
                     if st is None or not all(math.isfinite(float(getattr(st,k))) for k in ('pos','vel','torq','t_mos','t_rotor')):
@@ -509,41 +524,77 @@ class SeeedB601FollowerBase(Robot):
                     self.send_action(action);return
                 for i,name in ids.items():
                     motor=self.motors[name]
-                    if i==7:motor.send_force_pos(q[i],HOME_COMMAND_SPEED_RAD_S,min(.05,self.config.force_pos_torque_ration))
-                    else:motor.send_pos_vel(q[i],HOME_COMMAND_SPEED_RAD_S)
-            states=read()
+                    if i==7:_tx_retry(motor.send_force_pos,q[i],HOME_GRIPPER_COMMAND_SPEED_RAD_S,min(.05,self.config.force_pos_torque_ration))
+                    else:_tx_retry(motor.send_pos_vel,q[i],HOME_COMMAND_SPEED_RAD_S)
+            for _ in range(16):self.bus.poll_feedback_once()
+            states=read();send({i:st.pos for i,st in states.items()});time.sleep(.1);states=read()
             if any(abs(st.pos)>4*math.pi for st in states.values()):raise RuntimeError('safe_zero: multi-turn offset outside homing range')
             if sync:sync.checkpoint()
             # Preserve the established CAN-ID stage order and park target.
             goal={i:0. for i in ids};goal[7]=math.radians(float(getattr(self.config,'gripper_park_deg',0.) or 0.))
             for stage,active in enumerate(((1,4,5,6),(2,3),(7,)),1):
+                is_gripper=(active==(7,))
+                stage_speed=HOME_GRIPPER_SPEED_RAD_S if is_gripper else HOME_SPEED_RAD_S
+                stage_accel=HOME_GRIPPER_ACCEL_RAD_S2 if is_gripper else HOME_ACCEL_RAD_S2
+                stage_max_speed=HOME_GRIPPER_MAX_SPEED_RAD_S if is_gripper else HOME_MAX_SPEED_RAD_S
+                stage_max_accel=HOME_GRIPPER_MAX_ACCEL_RAD_S2 if is_gripper else HOME_MAX_ACCEL_RAD_S2
+                stage_min_dur=HOME_GRIPPER_MIN_DURATION_S if is_gripper else HOME_MIN_DURATION_S
+                err_limit=HOME_GRIPPER_FOLLOWING_ERROR_RAD if is_gripper else HOME_FOLLOWING_ERROR_RAD
                 states=read();target={i:st.pos for i,st in states.items()};previous=dict(target)
-                logger.info('safe_zero stage%s: measured pose, max %.1f deg/s, smooth acceleration',stage,math.degrees(HOME_SPEED_RAD_S))
+                logger.info('safe_zero stage%s: measured pose, max %.1f deg/s, smooth acceleration',stage,math.degrees(stage_speed))
                 def hold():
                     read();send(target)
-                duration=sync.movement_duration([target[i] for i in active],[goal[i] for i in active],hold=hold) if sync else 2.
+                duration=sync.movement_duration(
+                    [target[i] for i in active],[goal[i] for i in active],
+                    speed=stage_speed,acceleration=stage_accel,min_duration=stage_min_dur,
+                    max_speed=stage_max_speed,max_acceleration=stage_max_accel,hold=hold,
+                ) if sync else stage_min_dur
                 following_error_samples=0
-                for interval,point in trajectory([target[i] for i in active],[goal[i] for i in active],hz=1/max(.02,min(.1,step_interval_s or .02)),min_duration=duration):
+                for interval,point in trajectory(
+                    [target[i] for i in active],[goal[i] for i in active],
+                    speed=stage_speed,acceleration=stage_accel,
+                    hz=1/max(1/30,min(.1,step_interval_s or (1/30))),min_duration=duration,
+                    max_speed=stage_max_speed,max_acceleration=stage_max_accel,
+                ):
+                    step_start=time.monotonic()
                     states=read()
                     errors={i:abs(states[i].pos-previous[i]) for i in active}
                     largest=max(errors.values())
-                    following_error_samples=following_error_samples+1 if largest>HOME_FOLLOWING_ERROR_RAD else 0
+                    following_error_samples=following_error_samples+1 if largest>err_limit else 0
                     if following_error_samples>=HOME_FOLLOWING_ERROR_SAMPLES:
-                        worst_joint=max(errors,key=errors.get)
-                        send({i:st.pos for i,st in states.items()})
-                        raise RuntimeError(
-                            f'safe_zero following error at motor {worst_joint}: '
-                            f'{largest:.2f} rad for {HOME_FOLLOWING_ERROR_SAMPLES} consecutive samples; '
-                            'holding measured pose'
-                        )
+                        catchup_deadline=time.monotonic()+.5
+                        while time.monotonic()<catchup_deadline:
+                            cs=time.monotonic()
+                            send(previous)
+                            states=read()
+                            errors={i:abs(states[i].pos-previous[i]) for i in active}
+                            largest=max(errors.values())
+                            if largest<=err_limit*.6:
+                                following_error_samples=0
+                                logger.info('safe_zero stage%s caught up cleanly (err=%.3f rad)',stage,largest)
+                                break
+                            time.sleep(max(.005,(1/30)-(time.monotonic()-cs)))
+                        else:
+                            worst_joint=max(errors,key=errors.get)
+                            st=states[worst_joint]
+                            send({i:s.pos for i,s in states.items()})
+                            raise RuntimeError(
+                                f'safe_zero following error at {getattr(self.config,"port","")} stage{stage} motor {worst_joint}: '
+                                f'{largest:.3f} rad (pos={st.pos:+.3f}, target={previous[worst_joint]:+.3f}, vel={st.vel:+.3f}, torq={st.torq:+.2f}); '
+                                'holding measured pose'
+                            )
                     for i,v in zip(active,point):target[i]=v
-                    send(target);previous=dict(target);time.sleep(interval)
+                    send(target);previous=dict(target)
+                    rem=max(.005,interval-(time.monotonic()-step_start))
+                    time.sleep(rem)
                 deadline=time.monotonic()+8;settled=0
                 while time.monotonic()<deadline:
+                    step_start=time.monotonic()
                     states=read();send(target)
                     settled=settled+1 if all(abs(states[i].pos-goal[i])<.035 and abs(states[i].vel)<.05 for i in active) else 0
                     if settled>=8:break
-                    time.sleep(.02)
+                    rem=max(.005,(1/30)-(time.monotonic()-step_start))
+                    time.sleep(rem)
                 else:raise RuntimeError('safe_zero not settled; keep torque and do not disable')
                 if sync:
                     sync.checkpoint(hold)
@@ -551,8 +602,8 @@ class SeeedB601FollowerBase(Robot):
             if any(abs(st.pos-goal[i])>=.035 or abs(st.vel)>=.05 for i,st in states.items()):raise RuntimeError('safe_zero final feedback not settled')
             if sync:sync.checkpoint(lambda:(read(),send(goal)))
             self._safe_zero_incomplete=False
-            logger.info('safe_zero: measured zero settled; holding 3 seconds before disconnect')
-            time.sleep(3.)
+            logger.info('safe_zero: measured zero settled; holding 0.5 seconds before disconnect')
+            time.sleep(.5)
             if exit_on_complete:raise KeyboardInterrupt('safe_zero completed')
         except Exception:
             # Never drop an arm mid-return after missing feedback/obstruction.
@@ -572,7 +623,16 @@ class SeeedB601FollowerBase(Robot):
 
         # Request and poll feedback from motorbridge
         for motor in self.motors.values():
-            motor.request_feedback()
+            for attempt in range(3):
+                try:
+                    motor.request_feedback()
+                    break
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if attempt < 2 and ("timed out" in msg or "timeout" in msg):
+                        time.sleep(0.005)
+                        continue
+                    raise
         # A missing sample is not a real zero; do not record or control from fabricated data.
         self.bus.poll_feedback_once()
         for motor_name, motor in self.motors.items():
@@ -650,6 +710,17 @@ class SeeedB601FollowerBase(Robot):
             else {}
         )
 
+        def _tx_retry(fn, *args):
+            for attempt in range(3):
+                try:
+                    return fn(*args)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if attempt < 2 and ("timed out" in msg or "timeout" in msg):
+                        time.sleep(0.005)
+                        continue
+                    raise
+
         for motor_name, position_degrees in goal_pos.items():
             try:
                 idx = self.motor_names.index(motor_name)
@@ -683,13 +754,13 @@ class SeeedB601FollowerBase(Robot):
                         tau_ff = self.mit_output_torque_limit(motor, pos_rad)
                         if tau_ff is None:
                             tau_ff = 0.0
-                        motor.send_mit(0, 0, 0, 1.5, tau_ff)
+                        _tx_retry(motor.send_mit, 0, 0, 0, 1.5, tau_ff)
                         logger.debug(
                             f"Sent MIT command to {motor_name}: pos={position_degrees:.2f}°, "
                             f"tau_ff={tau_ff:.2f}"
                         )
                     else:
-                        motor.send_force_pos(pos_rad, vel_rad, self.config.force_pos_torque_ration)
+                        _tx_retry(motor.send_force_pos, pos_rad, vel_rad, self.config.force_pos_torque_ration)
                         logger.debug(f"Sent FORCE_POS command to {motor_name}: pos={position_degrees:.2f}°, vel={vel_deg_s:.2f}°/s, ratio={0.1}")
                 else:
                     if self.motor_type == "rs":
@@ -700,13 +771,13 @@ class SeeedB601FollowerBase(Robot):
                             kp = getattr(self.config, "mit_kp", {}).get(motor_name, 0.0)
                             kd = getattr(self.config, "mit_kd", {}).get(motor_name, 0.0)
                         tau = gravity_tau.get(motor_name, 0.0)
-                        motor.send_mit(pos_rad, 0, kp, kd, tau)
+                        _tx_retry(motor.send_mit, pos_rad, 0, kp, kd, tau)
                         logger.debug(
                             f"Sent MIT command to {motor_name}: "
                             f"pos={position_degrees:.2f}°, kp={kp}, kd={kd}, tau_ff={tau:.3f}"
                         )
                     else:
-                        motor.send_pos_vel(pos_rad, 32)
+                        _tx_retry(motor.send_pos_vel, pos_rad, 32)
                         logger.debug(f"Sent POS_VEL command to {motor_name}: target={pos_rad:.2f},pos={position_degrees:.2f}°, vel={vel_deg_s:.2f}°/s")
 
         # motorbridge sends packets mostly synchronously here over loop, 

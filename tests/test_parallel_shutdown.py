@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 from backend.coordinated_shutdown import ShutdownGroup, ShutdownCancelled, parallel_shutdown
+from backend.homing_profile import HOME_SPEED_RAD_S
 from backend.shutdown_worker import home_arm
 
 PACKAGE=Path('/home/legion/rebot_lerobot/lerobot/lerobot-robot-seeed-b601/lerobot_robot_seeed_b601')
@@ -89,7 +90,9 @@ class GroupTests(unittest.TestCase):
         def operation(distance,group):
             values.append(group.movement_duration([distance],[0.]))
         parallel_shutdown([.1,1.],operation)
-        self.assertEqual(values,[3.75,3.75])
+        expected=max(2.0,1.875/HOME_SPEED_RAD_S)
+        self.assertEqual(values[0],values[1])
+        self.assertAlmostEqual(values[0],expected)
 
 
 class ExplicitHomeTests(unittest.TestCase):

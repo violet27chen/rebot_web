@@ -10,7 +10,10 @@ from unittest.mock import Mock,patch
 import numpy as np
 from backend.homing_profile import (
     trajectory, HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+    HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
     HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
+    HOME_GRIPPER_SPEED_RAD_S, HOME_GRIPPER_MAX_SPEED_RAD_S,
+    HOME_GRIPPER_MAX_ACCEL_RAD_S2, HOME_GRIPPER_COMMAND_SPEED_RAD_S,
 )
 from backend.shutdown_worker import home_arm
 import backend.main as main
@@ -82,23 +85,36 @@ class ProfileTests(unittest.TestCase):
         np.testing.assert_equal(q[0],[2.,-3.8]);np.testing.assert_allclose(q[-1],0,atol=1e-12)
         self.assertLessEqual(abs(v).max(),HOME_SPEED_RAD_S+1e-6)
         self.assertLessEqual(abs(a).max(),HOME_ACCEL_RAD_S2+1e-6)
-        self.assertGreater(dt*(len(q)-1),14.2)
-        self.assertLess(dt*(len(q)-1),14.3)
+        self.assertGreater(dt*(len(q)-1),10.8)
+        self.assertLess(dt*(len(q)-1),11.1)
     def test_new_profile_is_faster_without_step_changes_or_relaxed_bounds(self):
         old=list(trajectory([1.],[0.],speed=.15,acceleration=.20))
         new=list(trajectory([1.],[0.]))
-        self.assertEqual((HOME_SPEED_RAD_S,HOME_ACCEL_RAD_S2),(.50,.75))
-        self.assertAlmostEqual(new[0][0]*(len(new)-1),.30*old[0][0]*(len(old)-1))
+        self.assertEqual((HOME_SPEED_RAD_S,HOME_ACCEL_RAD_S2),(.65,1.00))
+        self.assertAlmostEqual(new[0][0]*(len(new)-1),(.15/HOME_SPEED_RAD_S)*old[0][0]*(len(old)-1))
         self.assertEqual(new[0][1],(1.,));self.assertEqual(new[-1][1],(0.,))
+    def test_speed_and_command_headroom_invariants_and_ceilings(self):
+        self.assertLessEqual(HOME_SPEED_RAD_S,HOME_MAX_SPEED_RAD_S)
+        self.assertLess(HOME_SPEED_RAD_S,HOME_COMMAND_SPEED_RAD_S)
+        self.assertLessEqual(HOME_GRIPPER_SPEED_RAD_S,HOME_GRIPPER_MAX_SPEED_RAD_S)
+        self.assertLess(HOME_GRIPPER_SPEED_RAD_S,HOME_GRIPPER_COMMAND_SPEED_RAD_S)
+        with self.assertRaises(ValueError):
+            list(trajectory([1.],[0.],speed=HOME_MAX_SPEED_RAD_S+.1))
+        with self.assertRaises(ValueError):
+            list(trajectory([1.],[0.],speed=HOME_GRIPPER_MAX_SPEED_RAD_S+.1,max_speed=HOME_GRIPPER_MAX_SPEED_RAD_S+.1))
+        with self.assertRaises(ValueError):
+            list(trajectory([1.],[0.],acceleration=HOME_GRIPPER_MAX_ACCEL_RAD_S2+.1,max_acceleration=HOME_GRIPPER_MAX_ACCEL_RAD_S2+.1))
     def test_short_return_has_a_soft_start_and_end(self):
         points=list(trajectory([.02],[0]));self.assertGreaterEqual(sum(dt for dt,_ in points),2.)
         self.assertLess(abs(points[1][1][0]-.02),.00001)
     def test_backend_homing_never_emits_a_fast_native_target(self):
         clock=Clock();motors={i:Motor(q) for i,q in enumerate([1,-.8,-1.2,.4,-.5,.3,-3.8],1)}
         home_arm(SimpleNamespace(poll_feedback_once=lambda:None),motors,position_mode=2,force_mode=4,sleep=clock.sleep,clock=clock.monotonic,log=lambda *a,**k:None)
-        for motor in motors.values():
-            self.assertLessEqual(max(v for q,v in motor.commands),HOME_COMMAND_SPEED_RAD_S)
-            self.assertLessEqual(max(abs(b[0]-a[0]) for a,b in zip(motor.commands,motor.commands[1:])),.0168)
+        for i,motor in motors.items():
+            cmd_limit=HOME_GRIPPER_COMMAND_SPEED_RAD_S if i==7 else HOME_COMMAND_SPEED_RAD_S
+            step_limit=.072 if i==7 else .025
+            self.assertLessEqual(max(v for q,v in motor.commands),cmd_limit)
+            self.assertLessEqual(max(abs(b[0]-a[0]) for a,b in zip(motor.commands,motor.commands[1:])),step_limit)
             self.assertEqual(motor.pos,0);self.assertEqual(motor.status,0)
     def test_normal_servo_lag_does_not_abort_the_return(self):
         clock=Clock();motors={i:LaggingMotor(q) for i,q in enumerate([1,-.8,-1.2,.4,-.5,.3,-3.8],1)}
@@ -124,11 +140,13 @@ class FollowerTests(unittest.TestCase):
         return obj,clock
     def test_installed_dm_follower_does_not_reuse_runtime_32rad_speed_or_half_second_gripper(self):
         arm,clock=self.make();arm.safe_zero(exit_on_complete=False)
-        self.assertFalse(arm._safe_zero_incomplete);self.assertGreater(clock.now,24)
-        self.assertLess(clock.now,45)
-        for motor in arm.motors.values():
-            self.assertLessEqual(max(v for q,v in motor.commands),HOME_COMMAND_SPEED_RAD_S)
-            self.assertLessEqual(max(abs(b[0]-a[0]) for a,b in zip(motor.commands,motor.commands[1:])),.0101)
+        self.assertFalse(arm._safe_zero_incomplete);self.assertGreater(clock.now,8.)
+        self.assertLess(clock.now,18.)
+        for name,motor in arm.motors.items():
+            cmd_limit=HOME_GRIPPER_COMMAND_SPEED_RAD_S if name=='gripper' else HOME_COMMAND_SPEED_RAD_S
+            step_limit=.072 if name=='gripper' else .025
+            self.assertLessEqual(max(v for q,v in motor.commands),cmd_limit)
+            self.assertLessEqual(max(abs(b[0]-a[0]) for a,b in zip(motor.commands,motor.commands[1:])),step_limit)
             self.assertEqual(motor.pos,0)
     def test_installed_follower_accepts_normal_servo_lag(self):
         arm,clock=self.make()
@@ -151,6 +169,55 @@ class FollowerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'following error'):arm.safe_zero(exit_on_complete=False)
         self.assertTrue(arm._safe_zero_incomplete);self.assertFalse(arm._in_safe_zero)
         motor=arm.motors['elbow_flex'];self.assertEqual(motor.commands[-1][0],-1.2)
+    def test_gripper_obstruction_aborts_and_holds_measured_pose(self):
+        arm,_=self.make();arm.motors['gripper'].stuck=True
+        with self.assertRaisesRegex(RuntimeError,'following error'):arm.safe_zero(exit_on_complete=False)
+        self.assertTrue(arm._safe_zero_incomplete);self.assertFalse(arm._in_safe_zero)
+        motor=arm.motors['gripper'];self.assertEqual(motor.commands[-1][0],-3.8)
+    def test_transient_heavy_lag_pauses_and_catches_up_without_abort(self):
+        arm,_=self.make(VENDOR_FOLLOWER,'data_collector.vendor.lerobot_robot_seeed_b601')
+        class TransientLagMotor(Motor):
+            def __init__(self,q):
+                super().__init__(q);self.frozen_left=22;self.armed=False
+            def send_pos_vel(self,q,v):
+                self.commands.append((q,v))
+                if self.pos>-1.0 and not self.armed and self.frozen_left>0:
+                    self.frozen_left-=1
+                    return
+                if self.frozen_left==0:self.armed=True
+                delta=q-self.pos
+                self.pos=q if abs(delta)<=.15 else self.pos+math.copysign(.15,delta)
+        arm.motors['elbow_flex']=TransientLagMotor(arm.motors['elbow_flex'].pos)
+        arm.safe_zero(exit_on_complete=False)
+        self.assertFalse(arm._safe_zero_incomplete)
+        self.assertTrue(all(abs(m.pos)<.035 for m in arm.motors.values()))
+    @unittest.skipUnless(VENDOR_FOLLOWER.exists(),'Wall-X vendor follower missing')
+    def test_transient_serial_timeout_retries_in_safe_zero_and_fails_on_non_timeout(self):
+        arm,_=self.make(VENDOR_FOLLOWER,'data_collector.vendor.lerobot_robot_seeed_b601')
+        class FlakyMotor(Motor):
+            def __init__(self,q):
+                super().__init__(q);self.fb_flaked=False;self.tx_flaked=False
+            def request_feedback(self):
+                if not self.fb_flaked:
+                    self.fb_flaked=True
+                    raise RuntimeError('request_feedback failed: dm-serial write failed: Operation timed out')
+            def send_pos_vel(self,q,v):
+                if not self.tx_flaked:
+                    self.tx_flaked=True
+                    raise RuntimeError('send_pos_vel failed: dm-serial write failed: Operation timed out')
+                super().send_pos_vel(q,v)
+        flaky=FlakyMotor(arm.motors['shoulder_pan'].pos)
+        arm.motors['shoulder_pan']=flaky
+        arm.safe_zero(exit_on_complete=False)
+        self.assertTrue(flaky.fb_flaked and flaky.tx_flaked)
+        self.assertFalse(arm._safe_zero_incomplete)
+
+        arm2,_=self.make(VENDOR_FOLLOWER,'data_collector.vendor.lerobot_robot_seeed_b601')
+        def hard_err():
+            raise RuntimeError('motor 1 fault 13')
+        arm2.motors['shoulder_pan'].request_feedback=hard_err
+        with self.assertRaisesRegex(RuntimeError,'motor 1 fault 13'):
+            arm2.safe_zero(exit_on_complete=False)
 
 
 class SdkTests(unittest.TestCase):

@@ -92,6 +92,21 @@ from backend.waybill_process import WaybillProcess, ScanBusy, ScanError
 from backend.training import training_mode, prepare_finetune, read_policy
 from backend.training_metrics import numeric_step, parse_metric
 from backend.remote_training_metrics_v2 import get_remote_training_metrics
+from backend.voice_service import (
+    VOICE_STATE_FILE,
+    VOICE_TRIGGER_FILE,
+    VoiceControlService,
+    read_voice_state,
+    write_voice_trigger,
+)
+from backend.omni_voice_service import (
+    DEFAULT_ASSISTANT_NAME,
+    DEFAULT_INTENT_MODEL,
+    DEFAULT_OMNI_MODEL,
+    DEFAULT_OMNI_VOICE,
+    DEFAULT_OMNI_WS_URL,
+    OmniVoiceService,
+)
 from backend.episode_descriptions import (
     BACKUP_DIR, DESCRIPTIONS, MAX_LENGTH as MAX_DESCRIPTION_LENGTH,
     episode_files, episode_token,
@@ -171,7 +186,7 @@ HOST = os.environ.get("WEB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WEB_PORT", "8000"))
 
 # 需要真实硬件串口连接的操作（未连接则优雅拒绝）
-HW_KINDS = {"teleoperate", "record", "eval", "replay", "robot-client",
+HW_KINDS = {"teleoperate", "record", "eval", "eval-standby", "replay", "robot-client",
             "calibrate-leader", "calibrate-follower",
             "calibrate-left-leader", "calibrate-left-follower",
             "calibrate-right-leader", "calibrate-right-follower", "grasp-execute", "home-and-disable", "zero-adjust", "sorting-run"}
@@ -295,6 +310,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "model": "deepseek-flash",
         "api_key": "",
         "prompt": "你是机器人视觉助手。只允许使用这些类别：{类别}。找出图中所有目标物体（不同类别、同类别的多个都要），只输出 JSON：{\"objects\": [{\"class\": \"类别名\", \"bbox\": [x1, y1, x2, y2]}, ...]}，bbox 使用 0~1 归一化坐标（左上角、右下角）。不要输出任何解释。",
+    },
+    "voice_omni": {
+        "mode": "omni",
+        "assistant_name": DEFAULT_ASSISTANT_NAME,
+        "ws_url": DEFAULT_OMNI_WS_URL,
+        "model": DEFAULT_OMNI_MODEL,
+        "voice": DEFAULT_OMNI_VOICE,
+        "api_key": "",
+        "instructions": "",
+        "speaker_enabled": True,
+        "echo_guard": True,
+        "intent_router_enabled": True,
+        "intent_model": DEFAULT_INTENT_MODEL,
     },
     "monitor_layout": {"mode":"coordinates", "frame_id":"workspace", "unit":"mm",
                        "left_base_mm":None, "right_base_mm":None, "base_center_distance_mm":None},
@@ -2024,6 +2052,59 @@ def _wallx_pre_pose_arg(cfg: dict) -> str:
     return "hover"
 
 
+def _build_lingbot_eval_command(cfg: dict, ev: dict, *, standby: bool = False) -> list[str]:
+    """Build LingBot-VLA 2.0 command line consistently for normal eval and voice standby."""
+    continuous = bool(ev.get("continuous_sort", False))
+    if standby:
+        num_ep = 1
+        ep_time = max(30, int(ev.get("max_sort_time_s") or 600)) if continuous else max(10, int(ev.get("episode_time_s") or 30))
+    elif continuous:
+        num_ep = 1
+        ep_time = max(30, int(ev.get("max_sort_time_s") or 600))
+    else:
+        num_ep = int(ev.get("num_episodes") or 1)
+        ep_time = int(ev.get("episode_time_s") or 30)
+    chunk_steps = int(ev.get("action_chunk_steps") or ev.get("async_chunk_size") or 50)
+    task_str = str(ev.get("single_task") or "快递分拣")
+    command = _py() + [
+        str(BACKEND_DIR / "lingbot_eval_entry.py"),
+        f"--policy_path={ev.get('policy_path')}",
+        f"--task={task_str}",
+        f"--num_episodes={num_ep}",
+        f"--episode_time_s={ep_time}",
+        f"--action_steps={chunk_steps}",
+        f"--prefetch_ratio={float(ev.get('async_prefetch_ratio') or 0.6)}",
+        f"--max_step_deg={float(ev.get('async_max_step_deg') or 2.0)}",
+        f"--camera_max_age_s={float(ev.get('async_max_age_s') or 1.5)}",
+        f"--lead-arm-steps={_int_or(ev.get('async_lead_arm_steps'), 6)}",
+        f"--lead-wrist-steps={_int_or(ev.get('async_lead_wrist_steps'), 6)}",
+        f"--lead-gripper-steps={_int_or(ev.get('async_lead_gripper_steps'), 6)}",
+    ]
+    if continuous:
+        idle_s = ev.get("idle_stop_s")
+        idle_val = 8.0 if idle_s is None or idle_s == "" else max(0.0, float(idle_s))
+        command.append("--continuous_sort")
+        command.append(f"--idle_stop_s={idle_val}")
+    control_hz = ev.get("async_control_hz")
+    if control_hz:
+        command.append(f"--control_hz={float(control_hz)}")
+    if not bool(ev.get("async_inference", True)):
+        command.append("--synchronous_inference")
+    if bool(ev.get("pre_pose_hover", False)) or standby:
+        pre_pose_val = _wallx_pre_pose_arg(cfg)
+        if pre_pose_val != "hover":
+            command.append(f"--pre-pose={pre_pose_val}")
+        elif bool(ev.get("pre_pose_hover", False)):
+            command.append(f"--pre-pose={pre_pose_val}")
+    if standby:
+        command.extend([
+            "--voice-standby",
+            f"--trigger-file={VOICE_TRIGGER_FILE}",
+            f"--state-file={VOICE_STATE_FILE}",
+        ])
+    return command
+
+
 def _int_or(value, default):
     try:
         return int(float(value))
@@ -2422,13 +2503,17 @@ def build_command(kind: str, cfg: dict, extra: Optional[dict] = None) -> list[st
     if kind == "train-resume":
         return _lerobot("lerobot-train") + [
             f"--config_path={e.get('config_path') or tr.get('resume_config')}", "--resume=true"]
-    if kind == "eval":
+    if kind in ("eval", "eval-standby"):
         pol_path = Path(str(ev.get('policy_path') or '')).expanduser()
         if not pol_path.is_absolute():
             pol_path = ROOT / pol_path
         if (pol_path / 'config.json').is_file():
             try:
                 pol_cfg = read_policy(pol_path)
+                if kind == 'eval-standby':
+                    if pol_cfg.get('type') != 'lingbotvla':
+                        raise ApiError('语音热备待命模式仅支持 LingBot-VLA 2.0 策略模型', 400)
+                    return _build_lingbot_eval_command(cfg, ev, standby=True)
                 if pol_cfg.get('type') == 'wallx':
                     configured = list(cfg.get('cameras') or [])
 
@@ -2501,46 +2586,11 @@ def build_command(kind: str, cfg: dict, extra: Optional[dict] = None) -> list[st
                         command.append(f"--pre-pose={_wallx_pre_pose_arg(cfg)}")
                     return command
                 if pol_cfg.get('type') == 'lingbotvla':
-                    # LingBot-VLA 2.0 走 Eye-to-Hand 超高频闭环入口：一次推理盲执行的开环已废弃，
-                    # 这里把异步闭环调优参数（提前补充比例 / 单帧限幅 / 相机过期阈值）以及持续分拣模式透传下去。
-                    continuous = bool(ev.get("continuous_sort", False))
-                    if continuous:
-                        num_ep = 1
-                        ep_time = max(30, int(ev.get("max_sort_time_s") or 600))
-                    else:
-                        num_ep = int(ev.get("num_episodes") or 1)
-                        ep_time = int(ev.get("episode_time_s") or 30)
-                    chunk_steps = int(ev.get("action_chunk_steps") or ev.get("async_chunk_size") or 50)
-                    task_str = str(ev.get("single_task") or "快递分拣")
-                    command = _py() + [
-                        str(BACKEND_DIR / "lingbot_eval_entry.py"),
-                        f"--policy_path={ev.get('policy_path')}",
-                        f"--task={task_str}",
-                        f"--num_episodes={num_ep}",
-                        f"--episode_time_s={ep_time}",
-                        f"--action_steps={chunk_steps}",
-                        f"--prefetch_ratio={float(ev.get('async_prefetch_ratio') or 0.6)}",
-                        f"--max_step_deg={float(ev.get('async_max_step_deg') or 2.0)}",
-                        f"--camera_max_age_s={float(ev.get('async_max_age_s') or 1.5)}",
-                        f"--lead-arm-steps={_int_or(ev.get('async_lead_arm_steps'), 6)}",
-                        f"--lead-wrist-steps={_int_or(ev.get('async_lead_wrist_steps'), 6)}",
-                        f"--lead-gripper-steps={_int_or(ev.get('async_lead_gripper_steps'), 6)}",
-                    ]
-                    if continuous:
-                        idle_s = ev.get("idle_stop_s")
-                        idle_val = 8.0 if idle_s is None or idle_s == "" else max(0.0, float(idle_s))
-                        command.append("--continuous_sort")
-                        command.append(f"--idle_stop_s={idle_val}")
-                    control_hz = ev.get('async_control_hz')
-                    if control_hz:
-                        command.append(f"--control_hz={float(control_hz)}")
-                    if not bool(ev.get("async_inference", True)):
-                        command.append("--synchronous_inference")
-                    if bool(ev.get("pre_pose_hover", False)):
-                        command.append(f"--pre-pose={_wallx_pre_pose_arg(cfg)}")
-                    return command
+                    return _build_lingbot_eval_command(cfg, ev, standby=False)
             except ValueError as exc:
                 raise ApiError(f'无法读取评估模型配置：{exc}', 400) from exc
+        if kind == "eval-standby":
+            raise ApiError("语音热备待命模式仅支持 LingBot-VLA 2.0 策略模型", 400)
         action_steps = eval_action_chunk_steps(ev)
         flow_steps = eval_flow_matching_steps(ev)
         asynchronous = bool(ev.get('async_inference', True))
@@ -3018,7 +3068,7 @@ def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
                 env_extra['REBOT_RECORD_HOVER_WAIT_S'] = str(hover_wait)
         job = Job(name=name, kind=kind, command=cmd, display=shown, stdin_data=stdin_data)
         job.inference_mode = ('async_policy' if (env_extra or {}).get('REBOT_ASYNC_ACT') == '1' else 'synchronous') if kind == 'eval' else None
-        if kind == 'eval':
+        if kind == 'eval' or kind == 'eval-standby':
             path = Path(str(cfg_now.get('eval', {}).get('policy_path') or '')).expanduser()
             if not path.is_absolute():
                 path = ROOT / path
@@ -3047,7 +3097,7 @@ def _spawn(kind: str, name: str, cmd: list[str], display: Optional[str] = None,
         if kind == 'record':
             job.recording = RecordingProgress.from_command(cmd, hover=bool((env_extra or {}).get(RECORD_HOVER_ENV)))
         job.step_label = name
-        if kind in ('record', 'eval'):
+        if kind in ('record', 'eval', 'eval-standby'):
             env_extra = dict(env_extra or {}, REBOT_WEB_RECORD_CONTROL='1')
         try:
             if job.policy_type == 'wallx':
@@ -3088,7 +3138,7 @@ def _policy_job_env(kind: str, cfg: dict) -> Optional[dict]:
 
     VLM 已在本地缓存就强制离线（避免联网 HEAD 卡半天）；
     没缓存则用国内镜像下载。"""
-    if kind == "eval":
+    if kind in ("eval", "eval-standby"):
         path = str(((cfg.get("eval") or {}).get("policy_path") or "")).strip()
     elif kind in ("policy-server", "robot-client"):
         path = str(((cfg.get("async_inference") or {}).get("model_path") or "")).strip()
@@ -3618,7 +3668,7 @@ def observer_supervisor():
         except Exception as exc:
             HUB.log(f'[monitor] 状态观察器：{_brief(exc)}','warn')
 
-CAMERA_JOB_KINDS = {"teleoperate", "record", "eval", "robot-client", "find-cameras", "sorting-run"}
+CAMERA_JOB_KINDS = {"teleoperate", "record", "eval", "eval-standby", "robot-client", "find-cameras", "sorting-run"}
 
 
 def camera_probe(index=0) -> Any:
@@ -3671,6 +3721,14 @@ async def lifespan(app: FastAPI):
                       name="lerobot-detect").start()
     yield
     if globals().get('SORTING'):SORTING.close()
+    try:
+        OMNI_VOICE.stop()
+    except Exception:
+        pass
+    try:
+        VOICE.stop_listening()
+    except Exception:
+        pass
     TELEMETRY.close()
     WAYBILL_SCANNER.close()
     VISION.stop()
@@ -6033,6 +6091,672 @@ def api_eval_lingbot_diagnostics_image(run_id: str, request_id: int, view: str):
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store"},
     )
+
+
+REWARD_SCORING_DIR = OUTPUTS_DIR / "reward_scoring"
+_REWARD_SCORING_LOCK = threading.Lock()
+_REWARD_STATE_LOCK = threading.Lock()
+_REWARD_SCORING_STATE = {
+    "running": False,
+    "last_error": "",
+    "last_run_id": "",
+    "updated_at": 0.0,
+}
+_REWARD_LABEL_ZH = {
+    "GOOD_RIGHT_PUSH": "奖励：右臂成功推走",
+    "GOOD_LEFT_PUSH": "奖励：左臂成功推走",
+    "GOOD_PUSH_OUT_LEFT": "奖励：已推至左侧出画",
+    "MISS_LEFT_SHALLOW": "惩罚：左臂没压到推空（高度偏浅）",
+    "MISS_RIGHT_SHALLOW": "惩罚：右臂没压到推空（高度偏浅）",
+    "MISS_LEFT_OFFSET": "惩罚：左臂位置偏了未碰实",
+    "MISS_RIGHT_OFFSET": "惩罚：右臂位置偏了未碰实",
+    "BAD_LEFT_SKEW": "惩罚：左臂推歪/蹭偏",
+    "BAD_RIGHT_SKEW": "惩罚：右臂推歪/蹭偏",
+    "BAD_LEFT_TIP_OVER": "重罚：左臂把盒子推立起来/推翻",
+    "BAD_RIGHT_TIP_OVER": "重罚：右臂把盒子推立起来/推翻",
+    "BAD_RIGHT_REVERSE": "重罚：右臂推反（向右）",
+    "BAD_LEFT_REVERSE": "重罚：左臂推反（向右）",
+    "BAD_RIGHT_DRAG_BACK": "重罚：右臂撤回未抬高带回",
+    "BAD_LEFT_DRAG_BACK": "重罚：左臂回摆/对准未抬高蹭回",
+    "BAD_RIGHT_OVERPRESS": "重罚：右臂压过头/扎箱",
+    "BAD_LEFT_OVERPRESS": "重罚：左臂压过头/扎箱",
+    "BAD_RIGHT_FLUNG": "重罚：右臂用力过猛把快递抽飞/丢失",
+    "BAD_LEFT_FLUNG": "重罚：左臂用力过猛把快递抽飞/丢失",
+    "UNSAFE_OVERLOAD": "重罚：物理校验异常（过载/撞限位）",
+    "UNSAFE_COLLISION": "重罚：物理校验异常（双臂干涉冲突）",
+    "PREPARE_REACH": "中性：右臂起步就位",
+    "RETREAT_RESET": "中性：右臂推完撤回",
+    "NEUTRAL": "中性：微调过渡",
+    "HUMAN_INTERVENTION": "跳过：检测到人手介入",
+    "OCCLUDED_OR_NODET": "跳过：盒子被遮挡/未检出",
+    "SKIP_STALE": "跳过：过期块未执行",
+}
+
+
+def _count_nonempty_lines(path: Path, limit: int = 2) -> int:
+    if not path.is_file():
+        return 0
+    count = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.strip():
+                    count += 1
+                    if count >= limit:
+                        break
+    except OSError:
+        return 0
+    return count
+
+
+def _list_scorable_eval_runs(limit: int = 25) -> list[dict]:
+    root = LINGBOT_DIAGNOSTICS_DIR
+    if not root.is_dir():
+        return []
+    candidates = []
+    for path in root.iterdir():
+        if not (path.is_dir() and LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(path.name)):
+            continue
+        inf_path = path / "inference.jsonl"
+        if _count_nonempty_lines(inf_path, limit=2) < 2:
+            continue
+        model_name = "unknown"
+        run_meta_path = path / "run.json"
+        if run_meta_path.is_file():
+            try:
+                meta = json.loads(run_meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("model_dir"):
+                    model_name = Path(str(meta["model_dir"])).name
+            except Exception:
+                pass
+        try:
+            mtime = inf_path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append({
+            "run_id": path.name,
+            "model": model_name,
+            "mtime": mtime,
+        })
+    candidates.sort(key=lambda item: (item["mtime"], item["run_id"]), reverse=True)
+    return candidates[:limit]
+
+
+def _enrich_scored_run(raw_run: dict) -> dict:
+    run = copy.deepcopy(raw_run)
+    run_id = str(run.get("run_id") or "")
+    preview_path = REWARD_SCORING_DIR / f"preview_{run_id}.jpg"
+    preview_url = None
+    if run_id and LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(run_id) and preview_path.is_file():
+        try:
+            ts_ms = int(preview_path.stat().st_mtime * 1000)
+        except OSError:
+            ts_ms = 0
+        preview_url = f"/api/eval/reward-scoring/image?run_id={run_id}&t={ts_ms}"
+    run["preview_url"] = preview_url
+    chunks = run.get("chunks")
+    if isinstance(chunks, list):
+        for chunk in chunks:
+            if isinstance(chunk, dict) and not chunk.get("label_zh"):
+                lbl = str(chunk.get("label") or "")
+                chunk["label_zh"] = _REWARD_LABEL_ZH.get(lbl, lbl)
+    return run
+
+
+def _load_reward_scoring_payload(selected_run_id: str = "") -> dict:
+    scores_path = REWARD_SCORING_DIR / "reward_scores.json"
+    raw_items: list[dict] = []
+    if scores_path.is_file():
+        try:
+            loaded = json.loads(scores_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                raw_items = [x for x in loaded if isinstance(x, dict) and x.get("run_id")]
+        except Exception:
+            raw_items = []
+
+    scored_by_id: dict[str, dict] = {}
+    for item in raw_items:
+        enriched = _enrich_scored_run(item)
+        scored_by_id[str(enriched["run_id"])] = enriched
+
+    available_runs = []
+    for cand in _list_scorable_eval_runs(25):
+        rid = cand["run_id"]
+        available_runs.append({
+            "run_id": rid,
+            "model": cand["model"],
+            "mtime": cand["mtime"],
+            "scored": rid in scored_by_id,
+        })
+
+    scored_runs = []
+    for rid in sorted(scored_by_id.keys(), reverse=True):
+        s = scored_by_id[rid]
+        scored_runs.append({
+            "run_id": rid,
+            "model": s.get("model", "unknown"),
+            "num_reqs": s.get("num_reqs", 0),
+            "detected_frames": s.get("detected_frames", 0),
+            "total_dx_px": s.get("total_dx_px"),
+            "good_chunks": s.get("good_chunks", 0),
+            "bad_chunks": s.get("bad_chunks", 0),
+            "total_reward": s.get("total_reward", 0.0),
+            "preview_url": s.get("preview_url"),
+        })
+
+    want = str(selected_run_id or "").strip()
+    if want:
+        selected = scored_by_id.get(want)
+    elif scored_runs:
+        selected = scored_by_id.get(scored_runs[0]["run_id"])
+    else:
+        selected = None
+
+    with _REWARD_STATE_LOCK:
+        state_snap = dict(_REWARD_SCORING_STATE)
+
+    return {
+        "ok": True,
+        "running": bool(state_snap["running"]),
+        "last_error": str(state_snap["last_error"] or ""),
+        "last_run_id": str(state_snap["last_run_id"] or ""),
+        "selected_run_id": want or (selected["run_id"] if selected else ""),
+        "available_runs": available_runs,
+        "scored_runs": scored_runs,
+        "selected": selected,
+    }
+
+
+@app.get("/api/eval/reward-scoring/latest")
+def api_eval_reward_scoring_latest(run_id: str = ""):
+    rid = str(run_id or "").strip()
+    if rid and not LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(rid):
+        raise ApiError("物理裁判局次编号格式无效", 400)
+    return _load_reward_scoring_payload(rid)
+
+
+@app.post("/api/eval/reward-scoring/run")
+def api_eval_reward_scoring_run(payload: Optional[dict] = Body(default=None)):
+    req = payload or {}
+    raw_run_id = str(req.get("run_id") or "").strip()
+    if raw_run_id and not LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(raw_run_id):
+        raise ApiError("物理裁判局次编号格式无效", 400)
+
+    if not _REWARD_SCORING_LOCK.acquire(blocking=False):
+        raise ApiError("物理裁判打分正在运行中，请稍候", 409)
+
+    try:
+        with _REWARD_STATE_LOCK:
+            _REWARD_SCORING_STATE["running"] = True
+            _REWARD_SCORING_STATE["last_error"] = ""
+
+        if raw_run_id:
+            target_dir = LINGBOT_DIAGNOSTICS_DIR / raw_run_id
+            if not target_dir.is_dir() or _count_nonempty_lines(target_dir / "inference.jsonl", limit=2) < 2:
+                raise ApiError(f"局次 {raw_run_id} 不存在或有效推理步数不足 2 步", 404)
+            target_run_id = raw_run_id
+        else:
+            candidates = _list_scorable_eval_runs(1)
+            if not candidates:
+                raise ApiError("暂无可评分的真机评测日志（至少需要 2 步推理记录）", 404)
+            target_run_id = candidates[0]["run_id"]
+
+        scorer_script = ROOT / "backend" / "eval_reward_scorer.py"
+        cmd = [
+            sys.executable,
+            str(scorer_script),
+            "--run-id", target_run_id,
+            "--merge",
+            "--log-root", str(LINGBOT_DIAGNOSTICS_DIR),
+            "--out-dir", str(REWARD_SCORING_DIR),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            msg = "物理裁判打分超时（>120s）"
+            with _REWARD_STATE_LOCK:
+                _REWARD_SCORING_STATE["last_error"] = msg
+            raise ApiError(msg, 500) from exc
+        except OSError as exc:
+            msg = f"无法启动物理裁判进程：{exc}"
+            with _REWARD_STATE_LOCK:
+                _REWARD_SCORING_STATE["last_error"] = msg
+            raise ApiError(msg, 500) from exc
+
+        if proc.returncode != 0:
+            raw_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            err_msg = raw_err[-400:] if len(raw_err) > 400 else raw_err
+            with _REWARD_STATE_LOCK:
+                _REWARD_SCORING_STATE["last_error"] = err_msg
+            raise ApiError(f"物理裁判打分失败：{err_msg}", 500)
+
+        with _REWARD_STATE_LOCK:
+            _REWARD_SCORING_STATE["last_error"] = ""
+            _REWARD_SCORING_STATE["last_run_id"] = target_run_id
+            _REWARD_SCORING_STATE["updated_at"] = time.time()
+    finally:
+        with _REWARD_STATE_LOCK:
+            _REWARD_SCORING_STATE["running"] = False
+        _REWARD_SCORING_LOCK.release()
+
+    return _load_reward_scoring_payload(target_run_id)
+
+
+@app.get("/api/eval/reward-scoring/image")
+def api_eval_reward_scoring_image(run_id: str):
+    if not LINGBOT_DIAGNOSTIC_RUN_RE.fullmatch(run_id):
+        raise ApiError("物理裁判局次编号格式无效", 400)
+    root = REWARD_SCORING_DIR.resolve()
+    target = root / f"preview_{run_id}.jpg"
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ApiError("物理裁判评分图不存在", 404)
+    return FileResponse(
+        resolved,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _is_voice_standby_running() -> bool:
+    with STATE.lock:
+        return bool(STATE.running() and STATE.job is not None and STATE.job.kind == "eval-standby")
+
+
+_STANDBY_STATE_LOCK = threading.Lock()
+_LAST_STANDBY_STATE = "idle"
+
+
+def _peek_standby_state() -> str:
+    """Read current standby state safely without mutating transition-announcement tracking."""
+    running = _is_voice_standby_running()
+    if not running:
+        return "idle"
+    raw = read_voice_state()
+    state = str(raw.get("state") or "starting")
+    return "starting" if state in ("idle", "stopped") else state
+
+
+def _voice_standby_status() -> dict:
+    global _LAST_STANDBY_STATE
+    running = _is_voice_standby_running()
+    raw = read_voice_state() if running else {}
+    state = str(raw.get("state") or ("starting" if running else "idle"))
+    if running and state in ("idle", "stopped"):
+        state = "starting"
+    if not running:
+        state = "idle"
+    with _STANDBY_STATE_LOCK:
+        prev_state = _LAST_STANDBY_STATE
+        _LAST_STANDBY_STATE = state
+    if prev_state in ("starting", "loading", "warming", "moving_hover") and state == "standby":
+        omni = globals().get("OMNI_VOICE")
+        if omni is not None:
+            try:
+                omni.announce_system_event(
+                    "【系统通知】机械臂热身已经全部完成，双臂已在悬停位就绪，请用简短活泼的一句话语音告诉用户热身完成、随时可以推快递。"
+                )
+            except Exception:
+                pass
+    return {
+        "running": running,
+        "state": state,
+        "round_count": int(raw.get("round_count") or 0),
+        "episode_time_s": raw.get("episode_time_s"),
+        "task": raw.get("task") or "",
+        "ts": raw.get("ts"),
+    }
+
+
+def _on_voice_command(action: str, text: str) -> None:
+    if action == "start_standby":
+        HUB.log(f"[语音识别] 听到「{text}」→ start_standby", "info")
+        res = _handle_omni_tool("start_standby", {})
+        HUB.log(f"[语音控制] {res.get('message') or res.get('error') or '已处理热身请求'}", "ok" if res.get("ok") else "warn")
+        return
+    standby = _voice_standby_status()
+    HUB.log(f"[语音识别] 听到「{text}」→ {action}", "info")
+    if not standby["running"]:
+        return
+    if action == "push" and standby["state"] != "standby":
+        HUB.log(f"[语音控制] 当前处于 {standby['state']} 状态，忽略重复触发「推」", "warn")
+        return
+    write_voice_trigger(action, text=text, source="voice")
+    HUB.log(f"[语音控制] 已触发热备动作：{action}（原话：「{text}」）", "ok")
+    if action == "shutdown" and standby["state"] in ("starting", "loading", "warming", "moving_hover"):
+        stop_all()
+
+
+def _voice_omni_cfg(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    raw_cfg = cfg if cfg is not None else load_config()
+    base = dict(DEFAULT_CONFIG["voice_omni"])
+    ov = raw_cfg.get("voice_omni") if isinstance(raw_cfg.get("voice_omni"), dict) else {}
+    for k, v in ov.items():
+        if v is not None:
+            base[k] = v
+    mode = str(base.get("mode") or "omni").strip().lower()
+    base["mode"] = mode if mode in ("omni", "local") else "omni"
+    base["assistant_name"] = str(base.get("assistant_name") or "").strip() or DEFAULT_ASSISTANT_NAME
+    base["ws_url"] = str(base.get("ws_url") or "").strip() or DEFAULT_OMNI_WS_URL
+    base["model"] = str(base.get("model") or "").strip() or DEFAULT_OMNI_MODEL
+    base["voice"] = str(base.get("voice") or "").strip() or DEFAULT_OMNI_VOICE
+    base["api_key"] = str(base.get("api_key") or "").strip() or str(os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+    base["instructions"] = str(base.get("instructions") or "").strip()
+    base["speaker_enabled"] = bool(base.get("speaker_enabled", True))
+    base["echo_guard"] = bool(base.get("echo_guard", True))
+    base["intent_router_enabled"] = bool(base.get("intent_router_enabled", True))
+    base["intent_model"] = str(base.get("intent_model") or "").strip() or DEFAULT_INTENT_MODEL
+    return base
+
+
+def _handle_omni_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Execute a verified robot/system action requested by 「小机」 via Realtime Function Calling."""
+    tool = str(name or "").strip()
+    standby = _voice_standby_status()
+
+    if tool == "start_push_parcel":
+        if not standby["running"]:
+            return {
+                "ok": False,
+                "reason": "not_standby",
+                "state": standby["state"],
+                "message": "当前尚未启动语音热备待命，需要先开启待命（约 15 到 20 秒加载模型）后才能推快递",
+            }
+        if standby["state"] != "standby":
+            return {
+                "ok": False,
+                "reason": "busy",
+                "state": standby["state"],
+                "message": f"机械臂当前处于 {standby['state']} 状态，请等待回到悬停待命位后再推",
+            }
+        task = str((args or {}).get("task") or "").strip()
+        write_voice_trigger("push", text=f"小机工具调用({tool})", source="omni", task=task)
+        HUB.log(f"[小机控臂] 已触发推快递动作（轮次 #{standby['round_count'] + 1}）", "ok")
+        return {
+            "ok": True,
+            "action": "push",
+            "state": "running",
+            "round_next": int(standby["round_count"]) + 1,
+            "message": "已驱动双臂机械臂立即开始向左推快递",
+        }
+
+    if tool == "abort_current_round":
+        if not standby["running"]:
+            return {"ok": False, "message": "当前没有正在运行的推快递任务"}
+        write_voice_trigger("abort_round", text="小机中止本轮", source="omni")
+        HUB.log("[小机控臂] 已触发中止本轮动作并回悬停", "warn")
+        return {"ok": True, "action": "abort_round", "message": "已中止当前推快递动作，双臂正在返回悬停待命位"}
+
+    if tool == "shutdown_standby":
+        if standby["running"]:
+            write_voice_trigger("shutdown", text="小机收工归零", source="omni")
+            if standby["state"] in ("starting", "loading", "warming", "moving_hover"):
+                stop_all()
+            HUB.log("[小机控臂] 已下发收工归零失能指令", "info")
+            return {"ok": True, "action": "shutdown", "message": "已下发收工指令，双臂正在安全归零并失能"}
+        if STATE.running():
+            return {"ok": False, "message": "当前有其他任务正在运行，请先停止当前任务再收工归零"}
+        try:
+            api_home_and_disable({"confirm": True})
+        except ApiError as exc:
+            return {"ok": False, "error": exc.detail, "message": f"无法执行收工归零：{exc.detail}"}
+        HUB.log("[小机控臂] 已启动收工归零并失能任务", "info")
+        return {"ok": True, "action": "home_and_disable", "message": "已启动双臂受控归零并失能收工"}
+
+    if tool == "start_standby":
+        if standby["running"]:
+            return {
+                "ok": True,
+                "already_running": True,
+                "state": standby["state"],
+                "message": f"语音热备已在运行中，当前状态为 {standby['state']}",
+            }
+        try:
+            if VOICE_STATE_FILE.exists():
+                VOICE_STATE_FILE.unlink()
+        except OSError:
+            pass
+        cfg = load_config()
+        try:
+            start_job("eval-standby", "LingBot-VLA 语音热备待命", cfg)
+        except ApiError as exc:
+            return {"ok": False, "error": exc.detail, "message": f"启动热备待命失败：{exc.detail}"}
+        return {
+            "ok": True,
+            "action": "start_standby",
+            "message": "已开始热身（启动 LingBot-VLA 2.0 热备待命），大约需要 15 到 20 秒加载模型并抬臂悬停，完成后我会告诉你",
+        }
+
+    if tool == "get_system_status":
+        with _WAYBILL_LOCK:
+            _ensure_waybill_loaded()
+            waybill_count = len(_WAYBILL_HISTORY)
+            latest_waybill = dict(_WAYBILL_LATEST) if isinstance(_WAYBILL_LATEST, dict) else None
+        cfg = load_config()
+        policy_path = str(((cfg.get("eval") or {}).get("policy_path")) or "")
+        v_cfg = _voice_omni_cfg(cfg)
+        return {
+            "ok": True,
+            "assistant_name": v_cfg["assistant_name"],
+            "standby": standby,
+            "waybill_count": waybill_count,
+            "latest_waybill": latest_waybill,
+            "policy_path": policy_path,
+            "message": (
+                f"当前热备状态 {standby['state']}，已完成 {standby['round_count']} 轮，"
+                f"累计已扫快递单号 {waybill_count} 个，策略模型 {policy_path or '未选择'}"
+            ),
+        }
+
+    return {"ok": False, "error": f"未知工具：{tool}", "message": f"不支持的工具调用：{tool}"}
+
+
+VOICE = VoiceControlService(on_command=_on_voice_command)
+OMNI_VOICE = OmniVoiceService(
+    tool_handler=_handle_omni_tool,
+    on_log=lambda msg, lv="info": HUB.log(msg, lv),
+    state_provider=_peek_standby_state,
+)
+OMNI_VOICE.configure(_voice_omni_cfg())
+
+
+def _sync_omni_voice_from_config() -> dict[str, Any]:
+    vcfg = _voice_omni_cfg()
+    OMNI_VOICE.configure(vcfg)
+    return vcfg
+
+
+def _combined_voice_status(vcfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    cfg_omni = vcfg or _sync_omni_voice_from_config()
+    omni_st = OMNI_VOICE.status()
+    local_st = VOICE.status()
+    standby = _voice_standby_status()
+
+    if omni_st["listening"] or omni_st["connected"] or omni_st["connection_state"] in ("connecting", "reconnecting"):
+        active_mode = "omni"
+    elif local_st["listening"]:
+        active_mode = "local"
+    else:
+        active_mode = cfg_omni["mode"]
+
+    active = omni_st if active_mode == "omni" else local_st
+    return {
+        "mode": active_mode,
+        "configured_mode": cfg_omni["mode"],
+        "assistant_name": omni_st["assistant_name"],
+        "listening": bool(omni_st["listening"] or local_st["listening"]),
+        "source": active.get("source") or "",
+        "sources": local_st.get("sources") or omni_st.get("sources") or [],
+        "model_ready": local_st.get("model_ready", False),
+        "model_dir": local_st.get("model_dir", ""),
+        "recognizer_loaded": local_st.get("recognizer_loaded", False),
+        "partial_text": active.get("partial_text") or "",
+        "last_final_text": active.get("last_final_text") or "",
+        "audio_level": active.get("audio_level") or 0,
+        "last_error": active.get("last_error") or "",
+        "recent_events": active.get("recent_events") or [],
+        "standby": standby,
+        "omni": omni_st,
+        "local": local_st,
+    }
+
+
+@app.get("/api/voice/status")
+def api_voice_status():
+    vcfg = _sync_omni_voice_from_config()
+    return _combined_voice_status(vcfg)
+
+
+@app.post("/api/voice/listen")
+def api_voice_listen(payload: Optional[dict] = Body(default=None)):
+    body = payload or {}
+    enabled = bool(body.get("enabled", True))
+    source = str(body.get("source") or "")
+    mode_req = str(body.get("mode") or "").strip().lower()
+    if mode_req in ("omni", "local"):
+        save_config({"voice_omni": {"mode": mode_req}})
+    vcfg = _sync_omni_voice_from_config()
+    mode = mode_req if mode_req in ("omni", "local") else vcfg["mode"]
+
+    try:
+        if not enabled:
+            OMNI_VOICE.stop()
+            VOICE.stop_listening()
+        elif mode == "omni":
+            VOICE.stop_listening()
+            OMNI_VOICE.configure(vcfg)
+            OMNI_VOICE.start(source=source)
+        else:
+            OMNI_VOICE.stop()
+            VOICE.start_listening(source=source)
+    except RuntimeError as exc:
+        raise ApiError(str(exc), 400) from exc
+    return _combined_voice_status(vcfg)
+
+
+@app.post("/api/voice/omni/config")
+def api_voice_omni_config(payload: Optional[dict] = Body(default=None)):
+    body = payload or {}
+    allowed = (
+        "mode",
+        "assistant_name",
+        "ws_url",
+        "model",
+        "voice",
+        "instructions",
+        "speaker_enabled",
+        "echo_guard",
+        "intent_router_enabled",
+        "intent_model",
+    )
+    patch: dict[str, Any] = {}
+    for k in allowed:
+        if k in body and body[k] is not None:
+            patch[k] = body[k]
+    if "mode" in patch:
+        m = str(patch["mode"]).strip().lower()
+        if m not in ("omni", "local"):
+            raise ApiError("语音模式仅支持 omni 或 local", 400)
+        patch["mode"] = m
+    if "api_key" in body:
+        raw_key = str(body.get("api_key") or "").strip()
+        if raw_key and "..." not in raw_key:
+            patch["api_key"] = raw_key
+    if patch:
+        save_config({"voice_omni": patch})
+    vcfg = _sync_omni_voice_from_config()
+    return ok(voice=_combined_voice_status(vcfg))
+
+
+@app.post("/api/voice/omni/text")
+def api_voice_omni_text(payload: Optional[dict] = Body(default=None)):
+    body = payload or {}
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise ApiError("请输入要发送给小机的消息内容", 400)
+    try:
+        OMNI_VOICE.send_text(text)
+    except RuntimeError as exc:
+        raise ApiError(str(exc), 409) from exc
+    except Exception as exc:
+        raise ApiError(f"发送失败：{_brief(exc)}", 500) from exc
+    return ok(sent=True, voice=_combined_voice_status())
+
+
+@app.post("/api/voice/standby/start")
+def api_voice_standby_start(payload: Optional[dict] = Body(default=None)):
+    cfg = load_config()
+    body = payload or {}
+    if isinstance(body.get("eval"), dict):
+        cfg = _deep_merge(cfg, {"eval": body["eval"]})
+    elif body:
+        ev_patch = {k: body[k] for k in ("policy_path", "single_task", "episode_time_s", "pre_pose_hover") if k in body}
+        if ev_patch:
+            cfg = _deep_merge(cfg, {"eval": ev_patch})
+    # Reset stale state/trigger before spawning standby daemon.
+    try:
+        if VOICE_STATE_FILE.exists():
+            VOICE_STATE_FILE.unlink()
+    except OSError:
+        pass
+    res = start_job("eval-standby", "LingBot-VLA 语音热备待命", cfg)
+    mic_source = str(body.get("source") or "")
+    vcfg = _sync_omni_voice_from_config()
+    already_listening = bool(OMNI_VOICE.status()["listening"] or VOICE.status()["listening"])
+    if not already_listening:
+        started_omni = False
+        if vcfg["mode"] == "omni" and vcfg["api_key"]:
+            try:
+                OMNI_VOICE.start(source=mic_source)
+                started_omni = True
+            except Exception as exc:
+                HUB.log(f"[小机语音] 自动开启端到端语音失败，尝试回退本地指令识别：{_brief(exc)}", "warn")
+        if not started_omni and VOICE.model_files() is not None:
+            try:
+                VOICE.start_listening(source=mic_source)
+            except Exception as exc:
+                HUB.log(f"[语音识别] 热备已启动，但自动开启麦克风失败：{_brief(exc)}", "warn")
+    voice_st = _combined_voice_status(vcfg)
+    return {**res, "voice": voice_st, "standby": voice_st["standby"]}
+
+
+@app.post("/api/voice/standby/stop")
+def api_voice_standby_stop():
+    standby = _voice_standby_status()
+    if not standby["running"]:
+        return ok(stopped=False, standby=standby)
+    write_voice_trigger("shutdown", text="网页按钮收工结束热备", source="ui")
+    if standby["state"] in ("starting", "loading", "warming"):
+        stop_all()
+    HUB.log("[语音热备] 已发送收工归零结束指令", "info")
+    return ok(stopped=True, standby=_voice_standby_status())
+
+
+@app.post("/api/voice/trigger")
+def api_voice_trigger(payload: Optional[dict] = Body(default=None)):
+    body = payload or {}
+    action = str(body.get("action") or "push").strip()
+    if action not in ("push", "abort_round", "shutdown"):
+        raise ApiError("无效的触发动作（支持 push / abort_round / shutdown）", 400)
+    standby = _voice_standby_status()
+    if not standby["running"]:
+        raise ApiError("当前未开启语音热备待命，请先点击「启动语音热备待命」", 409)
+    if action == "push" and standby["state"] != "standby":
+        raise ApiError(f"当前状态为「{standby['state']}」，请等待回到悬停待命位后再推", 409)
+    trig = write_voice_trigger(
+        action,
+        text=str(body.get("text") or ""),
+        source=str(body.get("source") or "ui"),
+        task=str(body.get("task") or ""),
+    )
+    HUB.log(f"[语音热备] 已下发触发指令：{action}", "ok")
+    return ok(trigger=trig, standby=_voice_standby_status())
 
 
 # ==================================================================

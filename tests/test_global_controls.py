@@ -16,6 +16,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 import backend.main as main
 from backend.dual_probe import names_from_registry
+from backend.homing_profile import HOME_COMMAND_SPEED_RAD_S, HOME_GRIPPER_COMMAND_SPEED_RAD_S
 from backend.shutdown_worker import home_arm
 from backend.zero_adjust_worker import adjust_zero
 from backend.motor_mode import ensure_mode_checked
@@ -66,7 +67,8 @@ class HomingTests(unittest.TestCase):
             self.assertEqual(m.commands[0][0],starts[i])
             self.assertEqual(m.pos,0);self.assertEqual(m.status,0)
             self.assertEqual(m.enables,1);self.assertGreaterEqual(m.disables,1)
-            self.assertTrue(all(speed<=.75 for _,speed in m.commands))
+            limit=HOME_GRIPPER_COMMAND_SPEED_RAD_S if i==7 else HOME_COMMAND_SPEED_RAD_S
+            self.assertTrue(all(speed<=limit for _,speed in m.commands))
     def test_missing_feedback_never_enables_or_disables(self):
         self.motors[3].missing=True
         with self.assertRaisesRegex(RuntimeError,'没有实测反馈'):self.home()

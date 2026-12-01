@@ -162,6 +162,81 @@ class FullActionChunkBufferTests(unittest.TestCase):
         self.assertEqual(buf.remaining(100), 50)
         np.testing.assert_allclose(buf.take(104), [60.0, 60.0])
 
+    def test_async_idle_first_chunk_does_not_skip_prefix(self):
+        buf = FullActionChunkBuffer(2, 18, max_age=1.5, align_obs_tick=True, blend_steps=5, overlap_handoff=True)
+        # Submitted at tick=0 when executed_steps=0; robot holds still during inference until tick=12.
+        c1 = {
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'obs_exec_step': 0,
+            'observed_at': 10.0,
+            'actions': np.repeat(np.arange(50, dtype=np.float32)[:, None], 2, axis=1),
+        }
+        self.assertTrue(buf.put(c1, 10.65, 12))
+        self.assertEqual(buf.last_skip_steps, 0)
+        self.assertEqual(buf.remaining(12), 50)
+        np.testing.assert_allclose(buf.take(12, now=10.65), [0.0, 0.0])
+
+    def test_async_overlap_handoff_blends_live_tail_with_exact_exec_steps(self):
+        buf = FullActionChunkBuffer(2, 18, max_age=1.5, align_obs_tick=True, blend_steps=5, overlap_handoff=True)
+        c1 = {
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'obs_exec_step': 0,
+            'observed_at': 10.0,
+            'actions': np.repeat(np.arange(50, dtype=np.float32)[:, None], 2, axis=1),
+        }
+        self.assertTrue(buf.put(c1, 10.0, 0))
+        for t in range(38):
+            buf.take(t, now=10.0 + t / 18.0)
+        self.assertEqual(buf.executed_steps, 38)
+        # Submitted at obs_exec_step=36; control executes up to tick=46 (executed_steps=47) before reply arrives at tick=47.
+        for t in range(38, 47):
+            buf.take(t, now=10.0 + t / 18.0)
+        self.assertEqual(buf.executed_steps, 47)
+        c2 = {
+            'generation': buf.generation,
+            'request_id': 2,
+            'start_tick': 36,
+            'obs_exec_step': 36,
+            'observed_at': 12.0,
+            'actions': np.repeat((np.arange(36, 86, dtype=np.float32) + 0.5)[:, None], 2, axis=1),
+        }
+        self.assertTrue(buf.put(c2, 12.6, 47))
+        self.assertEqual(buf.activated_chunks, 2)
+        self.assertEqual(buf.last_skip_steps, 11)
+        prev = 46.0
+        vals = [float(buf.take(t, now=12.6 + (t - 47) / 18.0)[0]) for t in range(47, 53)]
+        for v in vals:
+            self.assertGreaterEqual(v, prev)
+            prev = v
+        np.testing.assert_allclose(vals[-1], 52.5)
+
+    def test_stale_prefetched_chunk_rejected_on_take(self):
+        buf = FullActionChunkBuffer(2, 18, max_age=1.5, align_obs_tick=True, blend_steps=4, overlap_handoff=False)
+        c1 = {
+            'generation': buf.generation,
+            'request_id': 1,
+            'start_tick': 0,
+            'observed_at': 10.0,
+            'actions': np.full((5, 2), 1.0, dtype=np.float32),
+        }
+        c2 = {
+            'generation': buf.generation,
+            'request_id': 2,
+            'start_tick': 3,
+            'observed_at': 10.2,
+            'actions': np.full((10, 2), 2.0, dtype=np.float32),
+        }
+        self.assertTrue(buf.put(c1, 10.1, 0))
+        for t in range(5):
+            buf.take(t, now=10.1 + t * 0.05)
+        self.assertTrue(buf.put(c2, 11.0, 4))
+        self.assertIsNone(buf.take(5, now=12.0))
+        self.assertEqual(buf.stale_chunks, 1)
+
 
 class ProcessTests(unittest.TestCase):
     def policy(self, delay=.08, timeout=1):

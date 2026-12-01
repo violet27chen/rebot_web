@@ -34,17 +34,27 @@ import time
 try:
     from .motor_mode import ensure_mode_checked
     from .homing_profile import (
-        trajectory, HOME_SPEED_RAD_S, HOME_MAX_SPEED_RAD_S,
+        trajectory, HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
         HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
-        HOME_FOLLOWING_ERROR_SAMPLES,
+        HOME_FOLLOWING_ERROR_SAMPLES, HOME_MIN_DURATION_S,
+        HOME_GRIPPER_SPEED_RAD_S, HOME_GRIPPER_ACCEL_RAD_S2,
+        HOME_GRIPPER_MAX_SPEED_RAD_S, HOME_GRIPPER_MAX_ACCEL_RAD_S2,
+        HOME_GRIPPER_COMMAND_SPEED_RAD_S, HOME_GRIPPER_FOLLOWING_ERROR_RAD,
+        HOME_GRIPPER_MIN_DURATION_S,
     )
     from .coordinated_shutdown import parallel_shutdown
 except ImportError:
     from motor_mode import ensure_mode_checked
     from homing_profile import (
-        trajectory, HOME_SPEED_RAD_S, HOME_MAX_SPEED_RAD_S,
+        trajectory, HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
+        HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
         HOME_COMMAND_SPEED_RAD_S, HOME_FOLLOWING_ERROR_RAD,
-        HOME_FOLLOWING_ERROR_SAMPLES,
+        HOME_FOLLOWING_ERROR_SAMPLES, HOME_MIN_DURATION_S,
+        HOME_GRIPPER_SPEED_RAD_S, HOME_GRIPPER_ACCEL_RAD_S2,
+        HOME_GRIPPER_MAX_SPEED_RAD_S, HOME_GRIPPER_MAX_ACCEL_RAD_S2,
+        HOME_GRIPPER_COMMAND_SPEED_RAD_S, HOME_GRIPPER_FOLLOWING_ERROR_RAD,
+        HOME_GRIPPER_MIN_DURATION_S,
     )
     from coordinated_shutdown import parallel_shutdown
 
@@ -120,7 +130,7 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
             sync.check()
         for i, motor in motors.items():
             if i == 7:
-                motor.send_force_pos(target[i], speed, ratio)
+                motor.send_force_pos(target[i], HOME_GRIPPER_COMMAND_SPEED_RAD_S, ratio)
             else:
                 motor.send_pos_vel(target[i], HOME_COMMAND_SPEED_RAD_S)
 
@@ -155,6 +165,24 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
 
     for label, active in stages:
         log(f'[收工] {label}受控归零', flush=True)
+        is_gripper = (active == (7,))
+        if is_gripper:
+            stage_speed = min(
+                HOME_GRIPPER_SPEED_RAD_S,
+                max(speed, speed * (HOME_GRIPPER_SPEED_RAD_S / HOME_SPEED_RAD_S)),
+            )
+            stage_accel = HOME_GRIPPER_ACCEL_RAD_S2
+            stage_max_speed = HOME_GRIPPER_MAX_SPEED_RAD_S
+            stage_max_accel = HOME_GRIPPER_MAX_ACCEL_RAD_S2
+            stage_min_dur = HOME_GRIPPER_MIN_DURATION_S
+            err_limit = HOME_GRIPPER_FOLLOWING_ERROR_RAD
+        else:
+            stage_speed = speed
+            stage_accel = HOME_ACCEL_RAD_S2
+            stage_max_speed = HOME_MAX_SPEED_RAD_S
+            stage_max_accel = HOME_MAX_ACCEL_RAD_S2
+            stage_min_dur = HOME_MIN_DURATION_S
+            err_limit = HOME_FOLLOWING_ERROR_RAD
         states = read()
         target = {i: state.pos for i, state in states.items()}
         start = [target[i] for i in active]
@@ -165,16 +193,35 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
             send(target)
 
         # 若处于双臂协同模式，对齐两臂所需的较长时间
-        duration = sync.movement_duration(start, [0.0] * len(active), speed=speed, hold=hold) if sync else 2.0
+        duration = sync.movement_duration(
+            start,
+            [0.0] * len(active),
+            speed=stage_speed,
+            acceleration=stage_accel,
+            min_duration=stage_min_dur,
+            max_speed=stage_max_speed,
+            max_acceleration=stage_max_accel,
+            hold=hold,
+        ) if sync else stage_min_dur
 
         # 五次多项式 Minimum-Jerk 轨迹插补
         following_error_samples = 0
-        for interval, point in trajectory(start, [0.0] * len(active), speed=speed, hz=30, min_duration=duration):
+        for interval, point in trajectory(
+            start,
+            [0.0] * len(active),
+            speed=stage_speed,
+            acceleration=stage_accel,
+            hz=30,
+            min_duration=duration,
+            max_speed=stage_max_speed,
+            max_acceleration=stage_max_accel,
+        ):
+            step_start = clock()
             states = read()
             errors = {i: abs(states[i].pos - previous[i]) for i in active}
             largest = max(errors.values())
             # 单次总线/采样抖动不能终止收工；连续超差才说明受阻或失去跟随。
-            if largest > HOME_FOLLOWING_ERROR_RAD:
+            if largest > err_limit:
                 following_error_samples += 1
             else:
                 following_error_samples = 0
@@ -184,25 +231,30 @@ def home_arm(bus, motors, *, position_mode, force_mode, ratio=0.12,
                 raise RuntimeError(
                     f'{label}归零未到位，电机 {worst_joint} 连续 '
                     f'{HOME_FOLLOWING_ERROR_SAMPLES} 次跟踪误差超过 '
-                    f'{HOME_FOLLOWING_ERROR_RAD:.2f} rad（实测 {largest:.2f} rad）；'
+                    f'{err_limit:.2f} rad（实测 {largest:.2f} rad）；'
                     '已停止继续收回'
                 )
             for i, value in zip(active, point):
                 target[i] = value
             send(target)
             previous = dict(target)
-            sleep(interval)
+            rem = interval - (clock() - step_start)
+            if rem > 0:
+                sleep(rem)
 
         # 连续 8 轮采样检验物理到位且完全静止
         settled = 0
         deadline = clock() + 6
         while clock() < deadline:
+            step_start = clock()
             states = read()
             send(target)
             settled = settled + 1 if all(abs(states[i].pos) < 0.035 and abs(states[i].vel) < 0.08 for i in active) else 0
             if settled >= 8:
                 break
-            sleep(1 / 30)
+            rem = (1 / 30) - (clock() - step_start)
+            if rem > 0:
+                sleep(rem)
         else:
             raise RuntimeError(f'{label}归零未到位（可能受阻或夹有物品），未失能，请处理后重试')
 

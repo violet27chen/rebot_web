@@ -54,6 +54,95 @@
       </div>
     </div>
 
+    <!-- 语音助手「小机」卡片已按需求暂时注释，恢复时删除本行与下方结束标记
+    <div class="card" id="voiceStandbyCard">
+      <div class="card-h">
+        <h2>语音助手「小机」· 端到端语音对话 &amp; 机械臂驱动</h2>
+        <span class="sub" id="voiceModelMeta">正在检查语音引擎状态…</span>
+      </div>
+      <div id="voiceBanner" style="border:2px solid var(--border,#cbd5e1);border-radius:10px;padding:14px 18px;background:var(--bg-subtle,rgba(148,163,184,0.08));display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
+        <div style="min-width:260px;flex:1">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="badge" id="voiceStandbyBadge">未启动热备</span>
+            <span class="badge" id="voiceMicBadge">麦克风未开启</span>
+            <span class="badge" id="voiceConnBadge">小机未连接</span>
+            <span class="muted" style="font-size:12.5px" id="voiceRoundText">已完成 0 轮</span>
+          </div>
+          <div style="font-size:19px;font-weight:700;margin-top:8px" id="voiceTranscriptText">点击「开启麦克风对话」后，直接对小机说「开始热身 / 准备干活」即可自动热身；就绪后随时语音推快递…</div>
+          <div class="muted" style="font-size:12.5px;margin-top:4px" id="voiceStatusDetail">支持语音聊天问答 + 工具调用驱动机械臂：开始热身、推快递、中止回悬停、查询已扫单号、收工归零</div>
+        </div>
+        <div style="min-width:150px">
+          <div style="font-size:12px;color:var(--muted,#64748b);margin-bottom:4px">麦克风音量</div>
+          <div style="width:150px;height:10px;border-radius:999px;background:rgba(148,163,184,0.25);overflow:hidden">
+            <div id="voiceLevelBar" style="width:0%;height:100%;background:var(--primary,#2563eb);transition:width 80ms linear"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="voiceChatFeed" style="margin-top:10px;max-height:170px;overflow-y:auto;border:1px solid var(--border,#e2e8f0);border-radius:8px;padding:8px 12px;background:var(--surface,#fff);font-size:13px;line-height:1.55">
+        <div class="muted">暂无对话记录，开启麦克风或下方发送文字即可与「小机」对话…</div>
+      </div>
+
+      <div class="row" style="margin-top:10px;align-items:center;gap:8px;flex-wrap:wrap">
+        <div class="field" style="flex:1;min-width:220px">
+          <input id="voiceTextInput" type="text" placeholder="文字测试直连小机（例如：小机你好，查一下当前状态 / 开始推快递）">
+        </div>
+        <button class="btn subtle" type="button" id="btnVoiceSendText" disabled>发送给小机</button>
+      </div>
+
+      <div class="row" style="margin-top:12px;align-items:flex-end;gap:12px;flex-wrap:wrap">
+        <div class="field" style="min-width:260px">
+          <label for="voiceModeSelect">语音引擎模式</label>
+          <select id="voiceModeSelect">
+            <option value="omni">端到端语音大模型「小机」(Qwen3.8-Omni-Realtime · 可对话可控臂)</option>
+            <option value="local">纯本地离线指令 (Sherpa-ONNX · 断网兜底)</option>
+          </select>
+        </div>
+        <div class="field" style="min-width:240px">
+          <label for="voiceMicSelect">麦克风输入源</label>
+          <select id="voiceMicSelect">
+            <option value="">系统默认麦克风</option>
+          </select>
+        </div>
+        <label class="check" style="margin-bottom:6px">
+          <input type="checkbox" id="chkVoiceTts" checked> 网页语音播报提示音（离线模式）
+        </label>
+      </div>
+
+      <details class="advanced-settings" style="margin-top:10px">
+        <summary>小机语音模型设置</summary>
+        <div class="row" style="margin-top:10px;gap:10px;flex-wrap:wrap">
+          <div class="field"><label for="omniNameInput">助手名称</label><input id="omniNameInput" type="text" value="小机"></div>
+          <div class="field">
+            <label for="omniVoiceSelect">音色</label>
+            <select id="omniVoiceSelect">
+              <option value="Tina">Tina（活泼女声）</option>
+              <option value="Chelsie">Chelsie（温柔女声）</option>
+              <option value="Serena">Serena（知性女声）</option>
+              <option value="Ethan">Ethan（阳光男声）</option>
+            </select>
+          </div>
+          <div class="field"><label for="omniModelInput">模型</label><input id="omniModelInput" type="text" value="qwen3.8-omni-flash-realtime"></div>
+          <div class="field" style="min-width:260px;flex:1"><label for="omniWsUrlInput">WebSocket 地址</label><input id="omniWsUrlInput" type="text" value="wss://dashscope.aliyuncs.com/api-ws/v1/realtime"></div>
+          <div class="field" style="min-width:240px;flex:1"><label for="omniApiKeyInput">百炼 API Key（已脱敏保护）</label><input id="omniApiKeyInput" type="password" placeholder="未配置；输入新 Key 保存"></div>
+        </div>
+        <div class="row" style="margin-top:8px;align-items:center;gap:16px;flex-wrap:wrap">
+          <label class="check"><input type="checkbox" id="chkOmniSpeaker" checked> 本机扬声器播报小机语音</label>
+          <label class="check"><input type="checkbox" id="chkOmniEchoGuard" checked> 小机说话时自动闭麦防回声</label>
+          <button class="btn subtle" type="button" id="btnOmniSaveConfig">保存小机配置</button>
+        </div>
+      </details>
+
+      <div class="btn-row" style="margin-top:12px;flex-wrap:wrap">
+        <button class="btn primary" type="button" id="btnVoiceStandbyStart">启动语音热备待命</button>
+        <button class="btn subtle" type="button" id="btnVoiceListenToggle">开启麦克风对话</button>
+        <button class="btn primary" type="button" id="btnVoicePushNow" disabled>立即推一次</button>
+        <button class="btn subtle" type="button" id="btnVoiceAbortRound" disabled>中止本轮回悬停</button>
+        <button class="btn danger" type="button" id="btnVoiceStandbyStop" disabled>结束热备并归零</button>
+      </div>
+    </div>
+    语音助手卡片结束 -->
+
     <div class="card">
       <div class="card-h"><h2>快递分拣 · 策略评估</h2></div>
       <form id="evalForm">
@@ -117,6 +206,68 @@
       </form>
     </div>
 
+    <div class="card" id="rewardScoringCard">
+      <div class="card-h">
+        <h2>物理裁判自动打分</h2>
+        <span class="sub" id="rewardScoreState">读取中…</span>
+      </div>
+      <div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap">
+        <div class="field wide">
+          <label for="rewardRunSelect">评测局次</label>
+          <select id="rewardRunSelect">
+            <option value="">最新一局（自动）</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" type="button" id="btnRunRewardScore">运行物理裁判打分</button>
+          <button class="btn subtle" type="button" id="btnRefreshRewardScore">刷新结果</button>
+          <a class="btn subtle" id="btnOpenRewardImg" href="#" target="_blank" rel="noopener" style="display:none">新窗口看大图</a>
+        </div>
+      </div>
+
+      <div id="rewardSummaryBanner" style="margin-top:12px;border:2px solid var(--border,#cbd5e1);border-radius:10px;padding:12px 16px;background:var(--bg-subtle,rgba(148,163,184,0.08));display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
+        <div style="min-width:240px;flex:1">
+          <div style="font-size:12px;color:var(--muted,#64748b)" id="rewardMetaLabel">物理裁判评分汇总</div>
+          <div style="font-size:16px;font-weight:700;margin-top:3px" id="rewardRunTitle">暂无评分记录</div>
+          <div class="muted" style="font-size:12.5px;margin-top:4px" id="rewardMetricsLine">点击「运行物理裁判打分」后自动生成红绿牌评分图与分步得分</div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <div style="text-align:center;padding:6px 12px;border-radius:8px;background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0)">
+            <div style="font-size:11.5px;color:var(--muted,#64748b)">绿牌奖励</div>
+            <div style="font-size:20px;font-weight:800;color:#15803d;font-variant-numeric:tabular-nums" id="rewardGoodCount">0</div>
+          </div>
+          <div style="text-align:center;padding:6px 12px;border-radius:8px;background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0)">
+            <div style="font-size:11.5px;color:var(--muted,#64748b)">红牌惩罚</div>
+            <div style="font-size:20px;font-weight:800;color:#b91c1c;font-variant-numeric:tabular-nums" id="rewardBadCount">0</div>
+          </div>
+          <div style="text-align:center;padding:6px 14px;border-radius:8px;background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0)">
+            <div style="font-size:11.5px;color:var(--muted,#64748b)">本局总分</div>
+            <div style="font-size:24px;font-weight:800;color:var(--text,#0f172a);font-variant-numeric:tabular-nums" id="rewardTotalScore">--</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="rewardPreviewWrap" style="margin-top:12px">
+        <img id="rewardPreviewImg" alt="物理裁判红绿牌评分图" style="display:none;width:100%;height:auto;border-radius:8px;border:1px solid var(--border,#cbd5e1);cursor:zoom-in">
+        <div id="rewardPreviewEmpty" class="muted" style="font-size:12.5px;padding:12px;border:1px dashed var(--border,#cbd5e1);border-radius:8px">暂无评分图，点击「运行物理裁判打分」对最新真机日志自动打分</div>
+      </div>
+
+      <div id="rewardChunkTableWrap" class="scroll" style="margin-top:12px;display:none">
+        <table class="table" id="rewardChunkTable">
+          <thead>
+            <tr>
+              <th>步骤</th>
+              <th>判定</th>
+              <th>裁判结论</th>
+              <th>分数</th>
+              <th>物理判据说明</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
     <details class="card advanced-settings"><summary>已保存配置的评估命令</summary><pre class="command-preview" id="workflowCommand">正在生成…</pre></details>
 
     <div class="card">
@@ -126,6 +277,6 @@
   </div>
   <script src="/static/js/common.js?v=3.7.2-20261123-text-header"></script>
   <script src="/static/js/autosave.js?v=3.6.2-20261118-02"></script>
-  <script src="/static/js/eval.js?v=3.7.2-20261124-lingbot2"></script>
+  <script src="/static/js/eval.js?v=3.9.4-20261201-voice-off"></script>
 </body>
 </html>

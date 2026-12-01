@@ -66,6 +66,8 @@ class TaskTextDataset:
         self.inner = dataset
         self.meta = dataset.meta
         tasks = dataset.meta.tasks
+        if "task" not in tasks.columns:
+            tasks = tasks.reset_index().rename(columns={"index": "task"})
         self.task_map = {
             int(row.task_index): str(row.task)
             for row in tasks[["task", "task_index"]].itertuples(index=False)

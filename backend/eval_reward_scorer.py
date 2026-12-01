@@ -90,10 +90,18 @@ def crop_top_view(img: np.ndarray) -> np.ndarray:
     return img[y0:, :top_w]
 
 
-def detect_parcel(model: YOLO, top_img: np.ndarray, conf: float = 0.12):
+def detect_parcel(model: YOLO, top_img: np.ndarray, conf: float = 0.12, device: str = ""):
     """返回 (工作区置信度最高的快递盒 bbox, 是否检出人手介入)。"""
     h, w = top_img.shape[:2]
-    res = model.predict(top_img, conf=conf, verbose=False)
+    predict_kwargs = {"conf": conf, "verbose": False}
+    if device:
+        predict_kwargs["device"] = device
+    try:
+        res = model.predict(top_img, **predict_kwargs)
+    except RuntimeError:
+        if device == "cpu":
+            raise
+        res = model.predict(top_img, conf=conf, verbose=False, device="cpu")
     if not res or res[0].boxes is None or len(res[0].boxes) == 0:
         return None, False
     boxes = res[0].boxes
@@ -186,7 +194,7 @@ def estimate_box_height_cm(depth_path: Path, box: dict, rgb_shape: tuple):
     return round(max(0.0, (z_table_local - z_box) / 10.0), 1)
 
 
-def score_run(model: YOLO, run_dir: Path, conf: float = 0.25):
+def score_run(model: YOLO, run_dir: Path, conf: float = 0.25, device: str = ""):
     inf_path = run_dir / "inference.jsonl"
     run_meta_path = run_dir / "run.json"
     if not inf_path.exists():
@@ -237,7 +245,7 @@ def score_run(model: YOLO, run_dir: Path, conf: float = 0.25):
             hands.append(False)
             continue
         top = crop_top_view(bgr)
-        box, has_hand = detect_parcel(model, top, conf=conf)
+        box, has_hand = detect_parcel(model, top, conf=conf, device=device)
         if box is not None:
             box["height_cm"] = estimate_box_height_cm(depth_img, box, top.shape)
         dets.append(box)
@@ -252,6 +260,7 @@ def score_run(model: YOLO, run_dir: Path, conf: float = 0.25):
                 "chunk_idx": i,
                 "request_id": r0.get("request_id", i + 1),
                 "label": "SKIP_STALE",
+                "label_zh": LABEL_ZH.get("SKIP_STALE", "SKIP_STALE"),
                 "reward": 0.0,
                 "reason": "过期丢弃块，未执行",
             })
@@ -639,6 +648,7 @@ def score_run(model: YOLO, run_dir: Path, conf: float = 0.25):
             "dx_px": round(dx, 1) if dx is not None else None,
             "dy_px": round(dy, 1) if dy is not None else None,
             "label": label,
+            "label_zh": LABEL_ZH.get(label, label),
             "reward": reward,
             "reason": reason,
             "img_before": img_paths[i],
@@ -772,6 +782,24 @@ def write_chinese_report(results: list, out_dir: Path):
     return report_path
 
 
+def _merge_reward_results(out_json: Path, new_results: list) -> list:
+    """将本次评分结果按 run_id 合并更新进既有 reward_scores.json，并按时间顺序排列。"""
+    by_id = {}
+    if out_json.exists():
+        try:
+            existing = json.loads(out_json.read_text(encoding="utf-8"))
+            if isinstance(existing, list):
+                for item in existing:
+                    if isinstance(item, dict) and item.get("run_id"):
+                        by_id[str(item["run_id"])] = item
+        except Exception:
+            pass
+    for item in new_results:
+        if isinstance(item, dict) and item.get("run_id"):
+            by_id[str(item["run_id"])] = item
+    return [by_id[k] for k in sorted(by_id.keys())]
+
+
 def main():
     parser = argparse.ArgumentParser(description="LingBot 真机日志摄像头裁判自动打分")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="YOLO 快递检测权重路径")
@@ -779,31 +807,43 @@ def main():
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="输出目录")
     parser.add_argument("--limit", type=int, default=12, help="扫描最近 N 局")
     parser.add_argument("--model-filter", default="", help="只保留模型名包含该子串的局次，如 clean58")
+    parser.add_argument("--run-id", default="", help="仅评分指定 run_id 局次目录")
+    parser.add_argument("--merge", action="store_true", help="将新评分结果合并更新到既有 reward_scores.json")
+    parser.add_argument("--device", default="", help="推理设备（如 cpu / cuda:0，留空自动且显存不足回退 CPU）")
     parser.add_argument("--conf", type=float, default=0.12, help="YOLO 置信度阈值")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    run_id = str(args.run_id or "").strip()
+    if run_id:
+        target_dir = Path(args.log_root) / run_id
+        if not target_dir.is_dir() or not (target_dir / "inference.jsonl").is_file():
+            print(f"[裁判错误] 评测日志目录或 inference.jsonl 不存在: {target_dir}")
+            raise SystemExit(1)
+        run_dirs = [target_dir]
+    else:
+        all_dirs = sorted(Path(args.log_root).glob("2026*"))
+        if args.model_filter:
+            filtered = []
+            for d in all_dirs:
+                meta_p = d / "run.json"
+                if meta_p.exists() and args.model_filter in meta_p.read_text(errors="ignore"):
+                    filtered.append(d)
+            run_dirs = filtered[-args.limit:]
+        else:
+            run_dirs = all_dirs[-args.limit:]
+
     print(f"[裁判] 加载快递检测模型: {args.model}")
     yolo = load_detector(args.model)
     print(f"[裁判] 模型类别: {yolo.names}")
 
-    all_dirs = sorted(Path(args.log_root).glob("2026*"))
-    if args.model_filter:
-        filtered = []
-        for d in all_dirs:
-            meta_p = d / "run.json"
-            if meta_p.exists() and args.model_filter in meta_p.read_text(errors="ignore"):
-                filtered.append(d)
-        run_dirs = filtered[-args.limit:]
-    else:
-        run_dirs = all_dirs[-args.limit:]
     results = []
     total_good = 0
     total_bad = 0
     for d in run_dirs:
-        res = score_run(yolo, d, conf=args.conf)
+        res = score_run(yolo, d, conf=args.conf, device=args.device)
         if res is None:
             continue
         results.append(res)
@@ -817,14 +857,19 @@ def main():
             icon = "🟢" if c["reward"] > 0 else ("🔴" if c["reward"] < 0 else "⚪")
             print(f"  {icon} chunk[{c['chunk_idx']}] {c['label']:20s} R={c['reward']:+5.2f} | {c['reason']}")
 
+    if run_id and not results:
+        print(f"[裁判错误] 局次 {run_id} 有效推理步骤不足 2 步，无法完成打分")
+        raise SystemExit(1)
+
     # 为每局保存纯中文可视化核验拼图，并生成纯中文审查报告
     for r in results:
         save_preview(r, out_dir / f"preview_{r['run_id']}.jpg")
 
     out_json = out_dir / "reward_scores.json"
-    out_json.write_text(json.dumps(results, ensure_ascii=False, indent=2))
-    report_path = write_chinese_report(results, out_dir)
-    print(f"\n[裁判完成] 共评分 {len(results)} 局 | 绿牌正例 {total_good} 段 | 红牌错题 {total_bad} 段")
+    all_results = _merge_reward_results(out_json, results) if args.merge else results
+    out_json.write_text(json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_path = write_chinese_report(all_results, out_dir)
+    print(f"\n[裁判完成] 本次评分 {len(results)} 局 | 绿牌正例 {total_good} 段 | 红牌错题 {total_bad} 段")
     print(f"[中文报告] {report_path}")
     print(f"[数据文件] {out_json}")
 

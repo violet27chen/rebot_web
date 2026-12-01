@@ -30,11 +30,13 @@ try:
     from .homing_profile import (
         HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
         HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+        HOME_GRIPPER_MAX_SPEED_RAD_S, HOME_GRIPPER_MAX_ACCEL_RAD_S2,
     )
 except ImportError:
     from homing_profile import (
         HOME_SPEED_RAD_S, HOME_ACCEL_RAD_S2,
         HOME_MAX_SPEED_RAD_S, HOME_MAX_ACCEL_RAD_S2,
+        HOME_GRIPPER_MAX_SPEED_RAD_S, HOME_GRIPPER_MAX_ACCEL_RAD_S2,
     )
 
 
@@ -120,7 +122,18 @@ class ShutdownGroup:
             if hold is not None:
                 hold()
 
-    def movement_duration(self, start, target, *, speed=HOME_SPEED_RAD_S, acceleration=HOME_ACCEL_RAD_S2, hold=None):
+    def movement_duration(
+        self,
+        start,
+        target,
+        *,
+        speed=HOME_SPEED_RAD_S,
+        acceleration=HOME_ACCEL_RAD_S2,
+        min_duration=2.0,
+        max_speed=HOME_MAX_SPEED_RAD_S,
+        max_acceleration=HOME_MAX_ACCEL_RAD_S2,
+        hold=None,
+    ):
         """
         计算双臂满足速度与加速度限制所需的最大时长，并在检查点同步对齐。
 
@@ -129,6 +142,9 @@ class ShutdownGroup:
             target (Sequence[float]): 目标角度列表。
             speed (float, optional): 最大角速度 (rad/s)。
             acceleration (float, optional): 最大角加速度 (rad/s²)。
+            min_duration (float, optional): 最短运动时长 (s)，默认 2.0。
+            max_speed (float, optional): 允许的速度上限 (rad/s)。
+            max_acceleration (float, optional): 允许的加速度上限 (rad/s²)。
             hold (callable, optional): 保持函数。
 
         Returns:
@@ -136,10 +152,17 @@ class ShutdownGroup:
         """
         if len(start) != len(target) or not start or not all(math.isfinite(v) for v in (*start, *target)):
             raise ValueError('双臂收工需要完整的有限实测角度')
-        if not (0 < speed <= HOME_MAX_SPEED_RAD_S) or not (0 < acceleration <= HOME_MAX_ACCEL_RAD_S2):
+        if (
+            not all(math.isfinite(v) for v in (speed, acceleration, min_duration, max_speed, max_acceleration))
+            or not (0 < max_speed <= HOME_GRIPPER_MAX_SPEED_RAD_S)
+            or not (0 < max_acceleration <= HOME_GRIPPER_MAX_ACCEL_RAD_S2)
+            or not (0 < speed <= max_speed)
+            or not (0 < acceleration <= max_acceleration)
+            or min_duration < 0
+        ):
             raise ValueError('双臂收工速度或加速度无效')
         delta = max(abs(a - b) for a, b in zip(start, target))
-        duration = max(2.0, 1.875 * delta / speed, math.sqrt((10 / math.sqrt(3)) * delta / acceleration))
+        duration = max(min_duration, 1.875 * delta / speed, math.sqrt((10 / math.sqrt(3)) * delta / acceleration))
         return self.checkpoint(hold, value=duration)
 
 
